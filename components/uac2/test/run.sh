@@ -110,6 +110,11 @@ expect() { # FILE TEXT...
 
 # The driver copy reads a UAC 1.0 endpoint's rate back after setting it; the original does not
 EP_RATE_READ="control: bmRequestType 0xA2 bRequest 0x81 wValue 0x0100"
+expect_rate_read() { # FILE ENDPOINT
+  [ "$(grep -c -F "$EP_RATE_READ" "$1")" = 1 ] \
+    || { echo "FAIL: $1 must contain exactly one endpoint rate read"; exit 1; }
+  expect "$1" "$EP_RATE_READ wIndex $2 wLength 3 -> 3 bytes"
+}
 without_rate_read() { grep -v -F "$EP_RATE_READ" "$1"; }
 
 # A UAC 1.0 speaker must get the same requests and the same packets from the driver copy as from the original, but
@@ -117,10 +122,9 @@ without_rate_read() { grep -v -F "$EP_RATE_READ" "$1"; }
 for rate in 44100 48000; do
   capture /tmp/uac1_orig_$rate.txt /tmp/stream_orig @uac1 full $rate 16 2 sizes
   capture /tmp/uac1_new_$rate.txt /tmp/stream_new @uac1 full $rate 16 2 sizes
+  expect_rate_read /tmp/uac1_new_$rate.txt 0x0001
   without_rate_read /tmp/uac1_new_$rate.txt | diff /tmp/uac1_orig_$rate.txt - > /dev/null \
     || { echo "FAIL: the UAC 1.0 speaker at $rate differs between the original and the driver copy"; exit 1; }
-  [ "$(grep -c -F "$EP_RATE_READ" /tmp/uac1_new_$rate.txt)" = 1 ] \
-    || { echo "FAIL: the UAC 1.0 speaker at $rate is not asked its rate once"; exit 1; }
   expect /tmp/uac1_new_$rate.txt "start result: OK"
   echo "ok: UAC 1.0 speaker $rate identical to the original driver but for the read of its rate"
 done
@@ -130,6 +134,7 @@ expect /tmp/uac1_new_48000.txt "sizes: 120000 packets in 40000 transfers, 230400
 # reading at the class-specific one never learns the endpoint's packet size and cannot start the stream.
 capture /tmp/a1_orig.txt /tmp/stream_orig descriptors/0cd4_102e.bin full 48000 16 2 sizes
 capture /tmp/a1_new.txt /tmp/stream_new descriptors/0cd4_102e.bin full 48000 16 2 sizes
+expect_rate_read /tmp/a1_new.txt 0x0003
 without_rate_read /tmp/a1_new.txt | diff /tmp/a1_orig.txt - > /dev/null \
   || { echo "FAIL: the Beosound A1 differs between the original and the driver copy"; exit 1; }
 expect /tmp/a1_new.txt "start result: OK" "192 bytes: 120000"
@@ -321,6 +326,7 @@ build capture_orig test_capture.c orig
 build capture_new test_capture.c ../usb_host_uac -DPATCHED
 capture /tmp/mic1_orig.txt /tmp/capture_orig descriptors/046d_085b.bin full 16000 16 2
 capture /tmp/mic1_new.txt /tmp/capture_new descriptors/046d_085b.bin full 16000 16 2
+expect_rate_read /tmp/mic1_new.txt 0x0082
 without_rate_read /tmp/mic1_new.txt | diff /tmp/mic1_orig.txt - > /dev/null \
   || { echo "FAIL: the webcam's microphone differs between the original and the driver copy"; exit 1; }
 expect /tmp/mic1_new.txt "PASS"
