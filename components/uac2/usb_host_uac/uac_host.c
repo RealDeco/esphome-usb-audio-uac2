@@ -158,6 +158,7 @@ typedef struct uac_host_device {
     uint8_t ctrl_iface_num;                         /*!< Control interface number */
     uint8_t *cs_ac_desc;                            /*!< Class-Specific Audio Control Interface descriptor */
     uint16_t bcd_adc;                               /*!< Audio Device Class release: 0x0100 or 0x0200 */
+    bool ep_freq_unreadable;                        /*!< UAC 1.0: an endpoint's rate could not be read, so none is read again */
 } uac_device_t;
 
 /**
@@ -289,6 +290,7 @@ static esp_err_t _uac_host_device_delete(uac_device_t *uac_device);
 static esp_err_t uac_cs_request_set(uac_device_t *uac_device, const uac_cs_request_t *req);
 static esp_err_t uac_cs_request_get(uac_device_t *uac_device, const uac_cs_request_t *req, size_t *actual_length);
 static esp_err_t uac_cs_request_set_ep_frequency(uac_iface_t *iface, uint8_t ep_addr, uint32_t freq);
+static void uac_check_ep_frequency(uac_iface_t *iface);
 static esp_err_t uac2_cs_request_set_clock_frequency(uac_iface_t *iface, uint8_t clock_id, uint32_t freq);
 static esp_err_t uac2_prepare_clock(uac_iface_t *iface, uint8_t clock_id, uint32_t freq);
 
@@ -2137,6 +2139,7 @@ static esp_err_t uac_host_interface_resume(uac_iface_t *iface)
         }
         if (ret == ESP_OK) {
             iface->ep_freq_set = true;
+            uac_check_ep_frequency(iface);
         } else if (iface->ep_freq_set) {
             // Already programmed earlier in this stream (resume after suspend): the device keeps that rate.
             ESP_LOGW(TAG, "Keeping previous EP frequency");
@@ -2218,6 +2221,11 @@ static esp_err_t uac_host_interface_resume(uac_iface_t *iface)
         if (usb_host_transfer_submit(fb_xfer) != ESP_OK) {
             ESP_LOGW(TAG, "Unable to read the feedback endpoint, streaming at the nominal rate");
         }
+    } else if (iface->dev_info.type == UAC_STREAM_TX &&
+               (iface->iface_alt[iface->cur_alt].ep_attr & USB_BM_ATTRIBUTES_SYNCTYPE_MASK) == USB_BM_ATTRIBUTES_SYNC_ASYNC) {
+        // The device plays from its own clock, so the nominal rate drifts from it
+        ESP_LOGI(TAG, "EP %d is asynchronous and no feedback is read: sending at the nominal rate",
+                 iface->iface_alt[iface->cur_alt].ep_addr & USB_B_ENDPOINT_ADDRESS_EP_NUM_MASK);
     }
 
     return ESP_OK;
@@ -2566,6 +2574,42 @@ static esp_err_t uac_cs_request_set_ep_frequency(uac_iface_t *iface, uint8_t ep_
     tmp[1] = (freq >> 8) & 0xff;
     tmp[2] = (freq >> 16) & 0xff;
     return uac_cs_request_set(iface->parent, &set_freq);
+}
+
+/**
+ * @brief UAC 1.0: read back the rate just set on the stream's endpoint, and warn if the device reports another
+ *
+ * A device can accept the rate and keep running at its old one. A device that stalls the read, answers short or
+ * answers 0 cannot report its rate, and is not asked again.
+ *
+ * @param[in] iface       Pointer to UAC interface structure
+ */
+static void uac_check_ep_frequency(uac_iface_t *iface)
+{
+    uac_device_t *uac_device = iface->parent;
+    if (uac_device->ep_freq_unreadable) {
+        return;
+    }
+    const uac_iface_alt_t *alt = &iface->iface_alt[iface->cur_alt];
+    uint8_t tmp[3] = { 0, 0, 0 };
+    const uac_cs_request_t get_freq = {
+        .bmRequestType = USB_BM_REQUEST_TYPE_DIR_IN | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_ENDPOINT,
+        .bRequest = UAC_GET_CUR,
+        .wValue = UAC_SAMPLING_FREQ_CONTROL << 8,
+        .wIndex = (0x00ff & alt->ep_addr),
+        .wLength = 3,
+        .data = tmp
+    };
+    size_t actual_length = 0;
+    const esp_err_t ret = uac_cs_request_get(uac_device, &get_freq, &actual_length);
+    const uint32_t freq = tmp[0] | (tmp[1] << 8) | ((uint32_t)tmp[2] << 16);
+    const int ep_num = alt->ep_addr & USB_B_ENDPOINT_ADDRESS_EP_NUM_MASK;
+    if (ret != ESP_OK || actual_length != 3 || freq == 0) {
+        ESP_LOGD(TAG, "EP %d frequency cannot be read back", ep_num);
+        uac_device->ep_freq_unreadable = true;
+    } else if (freq != alt->cur_sampling_freq) {
+        ESP_LOGW(TAG, "EP %d reports %"PRIu32" Hz after %"PRIu32" Hz was set", ep_num, freq, alt->cur_sampling_freq);
+    }
 }
 
 /**

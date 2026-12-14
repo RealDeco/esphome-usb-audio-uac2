@@ -54,8 +54,14 @@ static int g_dev_clock_settle_reads;
 static int g_dev_clock_unsettled;
 // One mark per clock or interface request, for tests of their order: G read rate, S set rate, v validity read that
 // says "not valid", V one that says "valid", I0/I1/... SET_INTERFACE with that alternate setting; g, s and x are a
-// rate read, a rate set and a SET_INTERFACE that the device stalled
+// rate read, a rate set and a SET_INTERFACE that the device stalled. E and R are a UAC 1.0 endpoint's rate set and
+// read, r a read of it that the device stalled.
 static char g_requests[512];
+// The rate each UAC 1.0 endpoint was last set to. A read of it answers that, or g_dev_ep_answer_hz unless that is
+// UINT32_MAX; the device stalls as many reads as g_stall_get_ep_rate says.
+static uint32_t g_dev_ep_hz[256];
+static uint32_t g_dev_ep_answer_hz = UINT32_MAX;
+static int g_stall_get_ep_rate;
 // How many SET_INTERFACE requests for a streaming alternate setting the device still stalls
 static int g_stall_set_interface;
 // How many reads and how many sets of a clock source's rate the device still stalls
@@ -117,6 +123,19 @@ esp_err_t usb_host_transfer_submit_control(usb_host_client_handle_t client_hdl, 
             }
             reply = 1;
             note_request(data[0] ? "V" : "v");
+        } else if (setup->bmRequestType == 0xA2 && setup->bRequest == 0x81 && (setup->wValue >> 8) == 0x01 && setup->wLength == 3) {
+            // Current rate of a UAC 1.0 endpoint
+            if (g_stall_get_ep_rate > 0) {
+                g_stall_get_ep_rate--;
+                printf(" -> stalled\n");
+                return stall_request(transfer, "r");
+            }
+            const uint32_t hz = g_dev_ep_answer_hz != UINT32_MAX ? g_dev_ep_answer_hz : g_dev_ep_hz[setup->wIndex & 0xFF];
+            data[0] = hz;
+            data[1] = hz >> 8;
+            data[2] = hz >> 16;
+            reply = 3;
+            note_request("R");
         } else {
             reply = setup->wLength;
             memset(data, 0, reply);
@@ -138,6 +157,10 @@ esp_err_t usb_host_transfer_submit_control(usb_host_client_handle_t client_hdl, 
             g_dev_clock_hz[setup->wIndex >> 8] = data[0] | data[1] << 8 | data[2] << 16 | (uint32_t)data[3] << 24;
             g_dev_clock_unsettled = g_dev_clock_settle_reads;
             note_request("S");
+        } else if (setup->bmRequestType == 0x22 && setup->bRequest == 0x01 && (setup->wValue >> 8) == 0x01 && setup->wLength == 3) {
+            // A new rate for a UAC 1.0 endpoint
+            g_dev_ep_hz[setup->wIndex & 0xFF] = data[0] | data[1] << 8 | (uint32_t)data[2] << 16;
+            note_request("E");
         } else if (setup->bmRequestType == 0x01 && setup->bRequest == 0x0B) {
             if (setup->wValue != 0 && g_stall_set_interface > 0) {
                 g_stall_set_interface--;

@@ -108,14 +108,21 @@ expect() { # FILE TEXT...
   for text in "$@"; do grep -q -F -- "$text" "$file" || { echo "FAIL: $file lacks: $text"; exit 1; }; done
 }
 
-# A UAC 1.0 speaker must get the same requests and the same packets from the driver copy as from the original
+# The driver copy reads a UAC 1.0 endpoint's rate back after setting it; the original does not
+EP_RATE_READ="control: bmRequestType 0xA2 bRequest 0x81 wValue 0x0100"
+without_rate_read() { grep -v -F "$EP_RATE_READ" "$1"; }
+
+# A UAC 1.0 speaker must get the same requests and the same packets from the driver copy as from the original, but
+# for the read of its rate
 for rate in 44100 48000; do
   capture /tmp/uac1_orig_$rate.txt /tmp/stream_orig @uac1 full $rate 16 2 sizes
   capture /tmp/uac1_new_$rate.txt /tmp/stream_new @uac1 full $rate 16 2 sizes
-  diff /tmp/uac1_orig_$rate.txt /tmp/uac1_new_$rate.txt > /dev/null \
+  without_rate_read /tmp/uac1_new_$rate.txt | diff /tmp/uac1_orig_$rate.txt - > /dev/null \
     || { echo "FAIL: the UAC 1.0 speaker at $rate differs between the original and the driver copy"; exit 1; }
+  [ "$(grep -c -F "$EP_RATE_READ" /tmp/uac1_new_$rate.txt)" = 1 ] \
+    || { echo "FAIL: the UAC 1.0 speaker at $rate is not asked its rate once"; exit 1; }
   expect /tmp/uac1_new_$rate.txt "start result: OK"
-  echo "ok: UAC 1.0 speaker $rate identical to the original driver"
+  echo "ok: UAC 1.0 speaker $rate identical to the original driver but for the read of its rate"
 done
 expect /tmp/uac1_new_44100.txt "sizes: 120000 packets in 40000 transfers, 21168000 bytes" "176 bytes: 108000" "180 bytes: 12000"
 expect /tmp/uac1_new_48000.txt "sizes: 120000 packets in 40000 transfers, 23040000 bytes"
@@ -123,10 +130,10 @@ expect /tmp/uac1_new_48000.txt "sizes: 120000 packets in 40000 transfers, 230400
 # reading at the class-specific one never learns the endpoint's packet size and cannot start the stream.
 capture /tmp/a1_orig.txt /tmp/stream_orig descriptors/0cd4_102e.bin full 48000 16 2 sizes
 capture /tmp/a1_new.txt /tmp/stream_new descriptors/0cd4_102e.bin full 48000 16 2 sizes
-diff /tmp/a1_orig.txt /tmp/a1_new.txt > /dev/null \
+without_rate_read /tmp/a1_new.txt | diff /tmp/a1_orig.txt - > /dev/null \
   || { echo "FAIL: the Beosound A1 differs between the original and the driver copy"; exit 1; }
 expect /tmp/a1_new.txt "start result: OK" "192 bytes: 120000"
-echo "ok: Beosound A1, class-specific endpoint descriptor first, identical to the original driver"
+echo "ok: Beosound A1, class-specific endpoint descriptor first, identical to the original driver but for the read of its rate"
 capture /tmp/ca7_sizes.txt /tmp/stream_new descriptors/0bda_4f25.bin high 44100 16 2 sizes
 expect /tmp/ca7_sizes.txt "sizes: 120000 packets in 5000 transfers, 2646000 bytes" "20 bytes: 58500" "24 bytes: 61500"
 echo "ok: CA7 High-Speed 44100 sizes"
@@ -275,6 +282,27 @@ for speed in high full; do
   echo "ok: feedback units, $speed speed"
 done
 
+# A UAC 1.0 endpoint's rate is read back after each set: another rate is a warning, and a device that cannot answer
+# is not asked again
+WRONG_RATE="[W][uac-host] EP 1 reports 44100 Hz after 48000 Hz was set"
+capture /tmp/eprate.txt /tmp/stream_new @uac1 full 48000 16 2 eprate
+expect /tmp/eprate.txt "$WRONG_RATE" "PASS"
+[ "$(grep -c 'Hz was set' /tmp/eprate.txt)" = 1 ] \
+  || { echo "FAIL: $(grep -c 'Hz was set' /tmp/eprate.txt) warnings about the endpoint's rate, 1 expected"; exit 1; }
+capture /tmp/eprate_zero.txt /tmp/stream_new @uac1 full 48000 16 2 eprate zero
+expect /tmp/eprate_zero.txt "PASS"
+! grep -q 'Hz was set' /tmp/eprate_zero.txt || { echo "FAIL: an endpoint rate read as 0 is warned about"; exit 1; }
+echo "ok: endpoint rate read back"
+
+# An asynchronous playback endpoint whose feedback is not read is sent the nominal rate, and the log says so
+NO_FEEDBACK="[I][uac-host] EP 1 is asynchronous and no feedback is read: sending at the nominal rate"
+capture /tmp/async.txt /tmp/stream_new @uac1 full 48000 16 2 eprate async
+expect /tmp/async.txt "$NO_FEEDBACK" "PASS"
+for file in /tmp/eprate.txt /tmp/feedback_high.txt /tmp/feedback_full.txt; do
+  ! grep -q 'no feedback is read' $file || { echo "FAIL: $file says no feedback is read"; exit 1; }
+done
+echo "ok: an asynchronous endpoint without feedback is named"
+
 # Packets the host controller skipped: the driver names each run of them and where in its transfer it sat
 capture /tmp/skips.txt /tmp/stream_new descriptors/0bda_4f25.bin high 48000 16 2 skips
 expect /tmp/skips.txt "Playback: skipped packets 0 to 1 of a transfer of 24" \
@@ -288,15 +316,15 @@ expect /tmp/skips.txt "Playback: skipped packets 0 to 1 of a transfer of 24" \
 echo "ok: positions of skipped packets"
 
 # Recording through the driver's read path. A UAC 1.0 microphone must come out of the driver copy as it does out of
-# the original; a UAC 2.0 one at High Speed has only the copy to go through.
+# the original, but for the read of its rate; a UAC 2.0 one at High Speed has only the copy to go through.
 build capture_orig test_capture.c orig
 build capture_new test_capture.c ../usb_host_uac -DPATCHED
 capture /tmp/mic1_orig.txt /tmp/capture_orig descriptors/046d_085b.bin full 16000 16 2
 capture /tmp/mic1_new.txt /tmp/capture_new descriptors/046d_085b.bin full 16000 16 2
-diff /tmp/mic1_orig.txt /tmp/mic1_new.txt > /dev/null \
+without_rate_read /tmp/mic1_new.txt | diff /tmp/mic1_orig.txt - > /dev/null \
   || { echo "FAIL: the webcam's microphone differs between the original and the driver copy"; exit 1; }
 expect /tmp/mic1_new.txt "PASS"
-echo "ok: UAC 1.0 microphone identical to the original driver ($(grep 'capture:' /tmp/mic1_new.txt | sed 's/^ *capture: //'))"
+echo "ok: UAC 1.0 microphone identical to the original driver but for the read of its rate ($(grep 'capture:' /tmp/mic1_new.txt | sed 's/^ *capture: //'))"
 for rate in 44100 48000; do
   capture /tmp/ca7_capture_$rate.txt /tmp/capture_new descriptors/0bda_4f25.bin high $rate 16 2
   expect /tmp/ca7_capture_$rate.txt "PASS"
