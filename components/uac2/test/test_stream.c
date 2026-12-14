@@ -15,6 +15,8 @@
 //             must say where in the transfer each run of them sat
 //   feedback  (driver copy only) checks that the driver takes a device's feedback in each of the units devices
 //             report it in, and that a second without one usable value shows in its report
+//   eprate    (driver copy only) checks the reads of a UAC 1.0 endpoint's rate after each set; zero has the device
+//             answer 0, async makes every playback endpoint asynchronous
 // @uac1 is the hand-built UAC 1.0 speaker in uac1_speaker_desc.h.
 // Built once against the original driver and once (-DPATCHED) against the UAC 2.0 copy.
 
@@ -476,6 +478,32 @@ static void run_clock(bool has_validity)
     printf("PASS\n");
 }
 
+// A UAC 1.0 stream start sets the rate on the endpoint and reads it back. Another rate is a warning, which run.sh
+// checks, and the stream still starts. A device that cannot answer is not asked again.
+static void run_eprate(bool answers_zero)
+{
+    if (answers_zero) {
+        expect_requests("first start, the device answering 0", "I1ER");
+        restart_stream();
+        expect_requests("restart", "I0I1E");
+        printf("PASS\n");
+        return;
+    }
+    expect_requests("first start", "I1ER");
+    g_dev_ep_answer_hz = 44100;
+    restart_stream();
+    expect_requests("restart, the device keeping 44100 Hz", "I0I1ER");
+    g_dev_ep_answer_hz = UINT32_MAX;
+    restart_stream();
+    expect_requests("restart, the device taking the rate", "I0I1ER");
+    g_stall_get_ep_rate = 1;
+    restart_stream();
+    expect_requests("restart, the device stalling the read", "I0I1Er");
+    restart_stream();
+    expect_requests("restart after a stalled read", "I0I1E");
+    printf("PASS\n");
+}
+
 // The units devices report their rate in. The USB specification has 10.14 frames per 1 ms frame in 3 bytes at Full
 // Speed and 16.16 frames per microframe in 4 bytes at High Speed. Devices also send one speed's unit at the other
 // speed, and either number format in either length.
@@ -668,6 +696,14 @@ int main(int argc, char **argv)
             }
         }
     }
+    if (argc > 7 && strcmp(argv[7], "async") == 0) {
+        // Make every isochronous OUT endpoint asynchronous (bmAttributes bits 3:2)
+        for (size_t i = 0; i + 3 < len && raw[i] != 0; i += raw[i]) {
+            if (raw[i + 1] == USB_B_DESCRIPTOR_TYPE_ENDPOINT && !(raw[i + 2] & 0x80) && (raw[i + 3] & 0x03) == 0x01) {
+                raw[i + 3] = (raw[i + 3] & ~0x0C) | 0x04;
+            }
+        }
+    }
 #endif
     g_config = (const usb_config_desc_t *)raw;
     g_speed = strcmp(argv[2], "high") == 0 ? USB_SPEED_HIGH : USB_SPEED_FULL;
@@ -695,6 +731,12 @@ int main(int argc, char **argv)
         g_dev_clock_settle_reads = 3;
         g_requests[0] = 0;
     }
+    const bool eprate_mode = strcmp(argv[6], "eprate") == 0;
+    const bool answers_zero = argc > 7 && strcmp(argv[7], "zero") == 0;
+    if (eprate_mode) {
+        g_dev_ep_answer_hz = answers_zero ? 0 : UINT32_MAX;
+        g_requests[0] = 0;
+    }
 #endif
     const bool alloc_mode = strcmp(argv[6], "alloc") == 0;
     g_iface = start_speaker(uac_device, atoi(argv[3]), atoi(argv[4]), atoi(argv[5]), alloc_mode && argc > 7 ? atoi(argv[7]) : 0);
@@ -710,6 +752,10 @@ int main(int argc, char **argv)
     }
     if (clock_mode) {
         run_clock(has_validity);
+        return 0;
+    }
+    if (eprate_mode) {
+        run_eprate(answers_zero);
         return 0;
     }
     if (strcmp(argv[6], "skips") == 0) {

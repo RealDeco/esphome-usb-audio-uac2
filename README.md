@@ -52,10 +52,16 @@ The aim is for this repository to become unnecessary: its parts are being offere
   24-bit setting started (see [The USB FIFO on Full-Speed chips](#the-usb-fifo-on-full-speed-chips)). The log also
   had about ten `skipped packets 0 to 0 of a transfer of 3` a minute (see [Known issues](#known-issues)). The
   device and the length of the runs were not given.
-- **Not run on hardware:** the ESP32-P4, Full-Speed ports (ESP32-S2, ESP32-S3; for the S3 there is only the report
+- **Reported from an ESP32-S3, with a descriptor dump, not run here:** two USB-C dongles, a TTGK (3302:20C1) and an
+  AXAGON (31B2:2037), which present UAC 1.0 at Full Speed, and a Sound Blaster Play! 3. The TTGK offers 16-, 24- and
+  32-bit stereo at 44.1, 48, 88.2 and 96 kHz, each on an asynchronous endpoint with no feedback endpoint. It played
+  48 kHz at 24 bits and 96 kHz at 16 bits, and stayed silent at 88.2 and 96 kHz at 24 bits although no packet failed
+  (see [Known issues](#known-issues)). The Sound Blaster played 96 kHz at 24 bits on the same board. The TTGK's
+  32-bit setting cannot start on an S3 (see [The USB FIFO on Full-Speed chips](#the-usb-fifo-on-full-speed-chips)).
+- **Not run on hardware:** the ESP32-P4, Full-Speed ports (ESP32-S2, ESP32-S3; for the S3 there are only the reports
   above), UAC 2.0 on a Full-Speed port, ESP-IDF 5.x, devices behind a hub, and the formats listed as untested under
   [Formats tested](#formats-tested). [minimal.yaml](examples/minimal.yaml) compiles for the ESP32-P4 and the
-  ESP32-S3 with ESP-IDF 5.5.6; with that report for the S3, this is all that is known about them. A device that
+  ESP32-S3 with ESP-IDF 5.5.6; with those reports for the S3, this is all that is known about them. A device that
   refuses a rate change has only run in the offline tests. So have recording
   through a device that needs conversion (the microphone's nearest setting and its conversion), a device that plays
   mono only, and the ASUS/Realtek card whose descriptor is in the tests. Recording has not been run on hardware since
@@ -69,7 +75,8 @@ The aim is for this repository to become unnecessary: its parts are being offere
   feedback in any unit but the Modi+'s has run on hardware is not known.
 
 Started by its format, a UAC 1.0 device gets the same requests and packets from the driver copy as from the original
-driver; the offline tests compare the two on a UAC 1.0 speaker, a Beosound A1's descriptor and a webcam microphone.
+driver, but for one: the copy reads back the rate it set on the endpoint. The offline tests compare the two on a
+UAC 1.0 speaker, a Beosound A1's descriptor and a webcam microphone.
 In the copy its playback transfers are sized for the stream, and settings the copy cannot stream are skipped (see
 [What the components change](#what-the-components-change)). The components start each stream by naming its
 setting, which the original cannot do, and their choice can differ from the original's format match: of the
@@ -190,7 +197,9 @@ all of this holds:
 
 - It offers mono or stereo PCM at a rate from 8 to 96 kHz, and the `speaker` is configured with one of its rates. A
   device that only offers more channels, DSD or faster rates has nothing the speaker can select.
-- It is adaptive or synchronous, or it is asynchronous with a feedback endpoint of its own. A device that expects the
+- It is adaptive or synchronous, or it is UAC 2.0 and asynchronous with a feedback endpoint of its own. The driver
+  reads no feedback from a UAC 1.0 device, so an asynchronous UAC 1.0 device is sent the nominal rate, as is an
+  asynchronous device without a feedback endpoint; the log says so when the stream starts. A device that expects the
   host to take the rate from its recording stream (implicit feedback) is sent the nominal rate and will drift.
 - Its clock source is fixed, or it is the first input of its clock selector. The driver does not ask the device which
   input is selected and does not switch it.
@@ -330,10 +339,15 @@ these changes:
 - Volume and mute through the UAC 2.0 requests.
 - Packet pacing from the bus speed and the endpoint's `bInterval`. The original assumes 1000 packets a second; a
   High-Speed endpoint takes up to 8000.
-- A feedback endpoint for asynchronous devices. The driver sends as many frames per packet as the device asks for,
-  kept in 16.16 fixed point. Devices do not agree on the unit they report in (10.14 or 16.16, per frame or per
-  microframe), so the driver takes it from the first value of a stream: the one that puts the value nearest the
-  nominal rate.
+- A feedback endpoint for asynchronous UAC 2.0 devices. The driver sends as many frames per packet as the device
+  asks for, kept in 16.16 fixed point. Devices do not agree on the unit they report in (10.14 or 16.16, per frame or
+  per microframe), so the driver takes it from the first value of a stream: the one that puts the value nearest the
+  nominal rate. An asynchronous playback endpoint whose feedback is not read logs `EP <N> is asynchronous and no
+  feedback is read: sending at the nominal rate` when its stream starts.
+- A UAC 1.0 rate set on the endpoint is read back, for playback and recording. A device that reports another rate
+  logs `EP <N> reports <rate> Hz after <rate> Hz was set`, and the stream still starts. A device that stalls the
+  read, answers short or answers 0 is not asked again; the stall logs one `Control transfer error`. The original
+  sets the rate and does not read it.
 - `uac_host_device_get_tx_progress()`: what playback has really taken from the buffer, and what the next transfer
   needs.
 - The caller can name the alternate setting to stream (`alt_setting` in `uac_host_stream_config_t`), and the driver
@@ -428,6 +442,9 @@ esp32:
 48 kHz, 16-bit mono (98 bytes), and `usb_host` rejects a configuration whose microphone needs more, such as 48 kHz
 stereo (196 bytes). A 582-byte playback endpoint and 196-byte recording packets do not fit in 800 bytes together.
 
+No split gives playback more than 600 bytes, so a setting whose endpoint declares more never starts on these chips.
+The TTGK's 32-bit setting declares 772.
+
 By these numbers, with the stereo microphone of the block under [Use](#use) a 16-bit setting that goes up to
 96 kHz (388 bytes) does not fit in the 364, and a device with no smaller setting stays silent. That has not been
 tried on hardware.
@@ -447,6 +464,12 @@ hardware, in the report.
   said, and [check_ram.sh](components/uac2/test/check_ram.sh) has not been run on that build. By the reasoning
   above, at Full Speed the handler has a 1 ms frame where High Speed leaves it 125 µs, so there the RAM placement
   would not be what decides it. The cause is not known.
+- **A dongle stays silent at 88.2 and 96 kHz, 24-bit, on an ESP32-S3.** The TTGK (see [Status](#status)) accepted
+  both formats and no packet failed, but nothing was heard. 48 kHz at 24 bits and 96 kHz at 16 bits played, and a
+  Sound Blaster Play! 3 played 96 kHz at 24 bits on the same board. Of the formats tried on the TTGK, only the
+  silent ones had packets over 512 bytes (528 to 576). A fault in the dongle is likely but not confirmed. That run was made
+  before the driver read the rate back; with it, the log shows whether the dongle reports the rate it was set to.
+  96 kHz at 16 bits or 48 kHz at 24 bits plays on it.
 - **Converting 48 kHz to 44.1 kHz on the board loses sync.** With a `resampler` speaker converting the rate in front
   of the USB speaker, Sendspin lost sync every 10 to 70 seconds, each time about 80 to 90 ms off. With the server
   delivering 44.1 kHz and no `resampler` speaker there was no loss. Where in the resampler path it arises is not
