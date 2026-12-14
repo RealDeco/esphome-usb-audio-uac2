@@ -466,8 +466,8 @@ hardware, in the report.
   would not be what decides it. The cause is not known.
 - **A dongle stays silent at 88.2 and 96 kHz, 24-bit, on an ESP32-S3.** The TTGK (see [Status](#status)) accepted
   both formats and no packet failed, but nothing was heard. 48 kHz at 24 bits and 96 kHz at 16 bits played, and a
-  Sound Blaster Play! 3 played 96 kHz at 24 bits on the same board. Of these, only the silent formats have packets
-  over 512 bytes (528 to 576). A fault in the dongle is the likely cause, but it is not confirmed. That run was made
+  Sound Blaster Play! 3 played 96 kHz at 24 bits on the same board. Of the formats tried on the TTGK, only the
+  silent ones had packets over 512 bytes (528 to 576). A fault in the dongle is likely but not confirmed. That run was made
   before the driver read the rate back; with it, the log shows whether the dongle reports the rate it was set to.
   96 kHz at 16 bits or 48 kHz at 24 bits plays on it.
 - **Converting 48 kHz to 44.1 kHz on the board loses sync.** With a `resampler` speaker converting the rate in front
