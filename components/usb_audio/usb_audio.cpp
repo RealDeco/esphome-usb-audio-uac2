@@ -131,7 +131,10 @@ void USBAudioComponent::loop() {
     ESP_LOGW(TAG, "%" PRIu32 " USB transfer errors", errors);
   }
 
-  // Stay awake while a lost device still waits to be closed.
+  // Stay awake while a lost device still waits to be closed, or a recording interface waits for microphone_interface.
+  if (this->mic_fallback_) {
+    return;
+  }
   if (std::any_of(this->endpoints_.begin(), this->endpoints_.end(),
                   [](const EndpointState &ep) { return ep.closing != nullptr; })) {
     return;
@@ -148,6 +151,17 @@ void USBAudioComponent::process_events_(uint32_t now) {
        queued > 0 && xQueueReceive(this->event_queue_, &event, 0) == pdTRUE; queued--) {
     this->process_event_(event, now);
   }
+  this->open_mic_fallback_(now);
+}
+
+void USBAudioComponent::open_mic_fallback_(uint32_t now) {
+  if (!this->mic_fallback_ || now - this->mic_fallback_since_ < MIC_FALLBACK_WAIT_MS) {
+    return;
+  }
+  this->mic_fallback_ = false;
+  ESP_LOGW(TAG, "microphone_interface %d is not a recording interface of this device; using interface %u",
+           this->preferred_mic_iface_, this->mic_fallback_iface_);
+  this->connect_(Endpoint::MICROPHONE, this->mic_fallback_addr_, this->mic_fallback_iface_);
 }
 
 void USBAudioComponent::dump_config() {
@@ -193,6 +207,7 @@ bool USBAudioComponent::teardown() {
   // Stop the platforms first, then let the worker close each device once its platform is idle. Without outputs nothing
   // is opened again.
   this->clear_outputs_();
+  this->mic_fallback_ = false;
   this->begin_close_(Endpoint::SPEAKER);
   this->begin_close_(Endpoint::MICROPHONE);
   // The loop time does not advance while components tear down.
@@ -352,16 +367,22 @@ void USBAudioComponent::process_event_(const USBAudioEvent &event, uint32_t now)
         this->add_output_(event.addr, event.iface_num);
         break;
       }
-      auto &ep = this->endpoint_(event.endpoint);
-      if (ep.closing != nullptr) {
-        // A device that came back waits until its old handle is closed; the queue keeps draining meanwhile, so the
-        // worker's CLOSED can arrive.
-        ep.connect_deferred = true;
-        ep.deferred_addr = event.addr;
-        ep.deferred_iface = event.iface_num;
-        break;
+      if (this->preferred_mic_iface_ >= 0) {
+        if (event.iface_num != this->preferred_mic_iface_) {
+          // Kept in case the device lacks microphone_interface; the first one a device announces, as without it.
+          if (!this->mic_fallback_ || this->mic_fallback_addr_ != event.addr) {
+            this->mic_fallback_ = true;
+            this->mic_fallback_addr_ = event.addr;
+            this->mic_fallback_iface_ = event.iface_num;
+            this->mic_fallback_since_ = now;
+          }
+          ESP_LOGD(TAG, "Microphone: skipping interface %u for microphone_interface %d", event.iface_num,
+                   this->preferred_mic_iface_);
+          break;
+        }
+        this->mic_fallback_ = false;
       }
-      this->open_stream_(event.endpoint, event.addr, event.iface_num);
+      this->connect_(event.endpoint, event.addr, event.iface_num);
       break;
     }
     case USBAudioEvent::Type::DISCONNECTED:
@@ -661,6 +682,19 @@ void USBAudioComponent::warn_cannot_play_(uint8_t iface, const SpeakerOutput &ou
     case CannotPlay::NONE:
       break;
   }
+}
+
+void USBAudioComponent::connect_(Endpoint endpoint, uint8_t addr, uint8_t iface_num) {
+  auto &ep = this->endpoint_(endpoint);
+  if (ep.closing != nullptr) {
+    // A device that came back waits until its old handle is closed; the queue keeps draining meanwhile, so the
+    // worker's CLOSED can arrive.
+    ep.connect_deferred = true;
+    ep.deferred_addr = addr;
+    ep.deferred_iface = iface_num;
+    return;
+  }
+  this->open_stream_(endpoint, addr, iface_num);
 }
 
 void USBAudioComponent::open_stream_(Endpoint endpoint, uint8_t addr, uint8_t iface_num) {

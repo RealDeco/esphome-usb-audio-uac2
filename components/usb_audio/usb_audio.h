@@ -112,6 +112,8 @@ class USBAudioComponent : public Component {
   static constexpr size_t MAX_OUTPUTS = 4;
   /// The speaker plays on this interface when the device has it and it can play, unless the selector's kind is found.
   void set_preferred_speaker_interface(uint8_t iface) { this->preferred_iface_ = iface; }
+  /// The microphone records from this interface when the device has it, else from the first one the device announces.
+  void set_preferred_microphone_interface(uint8_t iface) { this->preferred_mic_iface_ = iface; }
   /// The selector's kind; main loop only. A change switches the output when another one matches.
   void set_output_preference(OutputKind kind);
   OutputKind get_output_preference() const { return this->selector_; }
@@ -138,6 +140,9 @@ class USBAudioComponent : public Component {
 
  protected:
   static constexpr size_t EVENT_QUEUE_LENGTH = 16;
+  // How long another recording interface waits for microphone_interface; the driver announces a device's interfaces
+  // in one pass, so this only covers events split over two loops.
+  static constexpr uint32_t MIC_FALLBACK_WAIT_MS = 250;
   static constexpr size_t OP_QUEUE_LENGTH = 8;
   // Extra driver ring buffer space above the speaker's buffer_size, see Op::Type::OPEN.
   static constexpr uint32_t SPEAKER_RING_SLACK = 4;
@@ -234,6 +239,8 @@ class USBAudioComponent : public Component {
   void process_events_(uint32_t now);
   void process_event_(const USBAudioEvent &event, uint32_t now);
   void open_stream_(Endpoint endpoint, uint8_t addr, uint8_t iface_num);
+  void connect_(Endpoint endpoint, uint8_t addr, uint8_t iface_num);
+  void open_mic_fallback_(uint32_t now);
   void on_opened_(const USBAudioEvent &event);
   void on_started_(const USBAudioEvent &event);
   void on_resumed_(const USBAudioEvent &event);
@@ -330,6 +337,12 @@ class USBAudioComponent : public Component {
   // The list or the selector changed since the choice was last logged.
   bool say_choice_{false};
   int16_t preferred_iface_{-1};
+  int16_t preferred_mic_iface_{-1};
+  // The first other recording interface announced, opened when microphone_interface does not come; main loop only.
+  bool mic_fallback_{false};
+  uint8_t mic_fallback_addr_{0};
+  uint8_t mic_fallback_iface_{0};
+  uint32_t mic_fallback_since_{0};
   OutputKind selector_{OutputKind::AUTOMATIC};
   CallbackManager<void(int, OutputKind)> output_callback_;
   // The output the listeners heard last, -1 for none; get_open_output() gives it, so a listener that reads it first

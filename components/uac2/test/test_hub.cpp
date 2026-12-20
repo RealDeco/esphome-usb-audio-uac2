@@ -1054,6 +1054,102 @@ static void test_microphone_padded() {
   f.done();
 }
 
+// A device with two recording interfaces, as the Cubilux HLMS-C4 (mic on 1, line-in on 2), announced in `order`
+static void start_two_inputs(Fixture &f, int preferred, std::vector<uint8_t> order = {1, 2}) {
+  g_driver.interfaces = {{1, true, MICROPHONE_TERMINAL, {alt(2, 2, 16, {44100, 48000})}},
+                         {2, true, MICROPHONE_TERMINAL, {alt(2, 2, 16, {48000}), alt(2, 3, 24, {48000})}}};
+  f.microphone.configured = audio::AudioStreamInfo(16, 2, 48000);
+  if (preferred >= 0)
+    f.hub.set_preferred_microphone_interface(preferred);
+  f.setup();
+  for (const uint8_t number : order)
+    announce(number);
+  pump(f.hub);
+  f.microphone.resume();
+  pump(f.hub);
+}
+
+static void expect_microphone_open(Fixture &f, uint8_t iface) {
+  if (f.hub.open_interface(Endpoint::MICROPHONE) != iface)
+    fail("microphone interface %u is open, %u was expected", f.hub.open_interface(Endpoint::MICROPHONE), iface);
+  if (g_driver.last_start_iface != iface)
+    fail("interface %u was started, %u was expected", g_driver.last_start_iface, iface);
+}
+
+static void test_microphone_interface() {
+  {
+    // Without the option the first one announced, as before
+    Fixture f("microphone interface: default", {});
+    start_two_inputs(f, -1);
+    expect_microphone_open(f, 1);
+    f.done();
+  }
+  {
+    Fixture f("microphone interface: second", {});
+    start_two_inputs(f, 2);
+    expect_microphone_open(f, 2);
+    if (warnings() != 0)
+      fail("%d WARNINGs logged for a microphone_interface the device has:\n%s", warnings(),
+           host_log_warnings.c_str());
+    if (g_driver.open_calls != 1)
+      fail("%d opens, only the chosen interface should be opened", g_driver.open_calls);
+    f.done();
+  }
+  {
+    // The one asked for is announced after the other
+    Fixture f("microphone interface: first, announced last", {});
+    start_two_inputs(f, 1, {2, 1});
+    expect_microphone_open(f, 1);
+    if (warnings() != 0)
+      fail("%d WARNINGs logged:\n%s", warnings(), host_log_warnings.c_str());
+    f.done();
+  }
+  {
+    // The one asked for arrives a loop later, within the wait
+    Fixture f("microphone interface: announced a loop later", {});
+    g_driver.interfaces = {{1, true, MICROPHONE_TERMINAL, {alt(2, 2, 16, {48000})}},
+                           {2, true, MICROPHONE_TERMINAL, {alt(2, 2, 16, {48000})}}};
+    f.microphone.configured = audio::AudioStreamInfo(16, 2, 48000);
+    f.hub.set_preferred_microphone_interface(2);
+    f.setup();
+    announce(1);
+    f.hub.loop();
+    g_time_ms += 100;
+    announce(2);
+    pump(f.hub);
+    f.microphone.resume();
+    pump(f.hub);
+    expect_microphone_open(f, 2);
+    if (warnings() != 0)
+      fail("%d WARNINGs logged:\n%s", warnings(), host_log_warnings.c_str());
+    f.done();
+  }
+  {
+    Fixture f("microphone interface: missing", {});
+    start_two_inputs(f, 9);
+    expect_microphone_open(f, 1);
+    expect_warning("microphone_interface 9 is not a recording interface of this device; using interface 1");
+    if (warnings() != 1)
+      fail("%d WARNINGs logged, one was expected:\n%s", warnings(), host_log_warnings.c_str());
+    f.done();
+  }
+  {
+    // Plugged in again: the option still applies to the new device
+    Fixture f("microphone interface: replug", {});
+    start_two_inputs(f, 2);
+    unplug();
+    pump(f.hub);
+    g_driver.present = true;
+    for (const uint8_t number : {1, 2})
+      g_driver.callback(2, number, UAC_HOST_DRIVER_EVENT_RX_CONNECTED, g_driver.arg);
+    pump(f.hub);
+    f.microphone.resume();
+    pump(f.hub);
+    expect_microphone_open(f, 2);
+    f.done();
+  }
+}
+
 // The warning goes by the device's bit resolution; the format the platform converts from by its subframe size
 static void test_microphone_resolution() {
   {
@@ -1290,6 +1386,7 @@ int main() {
   test_microphone_narrowed();
   test_microphone_padded();
   test_microphone_resolution();
+  test_microphone_interface();
   test_in_use_at_plug_in();
   test_in_use_after_a_switch();
   test_in_use_after_unplug();

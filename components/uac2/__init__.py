@@ -15,12 +15,15 @@ from esphome.types import ConfigType
 DEPENDENCIES = ["usb_audio"]
 
 CONF_SPEAKER_INTERFACE = "speaker_interface"
+CONF_MICROPHONE_INTERFACE = "microphone_interface"
 
 CONFIG_SCHEMA = cv.Schema(
     {
         cv.GenerateID(CONF_USB_AUDIO_ID): cv.use_id(USBAudioComponent),
         # The playback interface usb_audio prefers when the device has it and it can play; the selector outranks it
         cv.Optional(CONF_SPEAKER_INTERFACE): cv.int_range(min=0, max=255),
+        # The recording interface usb_audio opens when the device has it, for one with several inputs
+        cv.Optional(CONF_MICROPHONE_INTERFACE): cv.int_range(min=0, max=255),
     }
 )
 
@@ -51,6 +54,9 @@ async def to_code(config: ConfigType) -> None:
     if (speaker_interface := config.get(CONF_SPEAKER_INTERFACE)) is not None:
         hub = await cg.get_variable(config[CONF_USB_AUDIO_ID])
         cg.add(hub.set_preferred_speaker_interface(speaker_interface))
+    if (microphone_interface := config.get(CONF_MICROPHONE_INTERFACE)) is not None:
+        hub = await cg.get_variable(config[CONF_USB_AUDIO_ID])
+        cg.add(hub.set_preferred_microphone_interface(microphone_interface))
     # A UAC 2.0 playback endpoint is sized for the device's fastest sample rate and can exceed the 512 bytes that a
     # High-Speed controller's default FIFO split gives periodic OUT transfers. usb_host sizes the FIFO only when
     # the configured format does not fit that split, and 48 kHz stereo does. On a Full-Speed chip the default is
