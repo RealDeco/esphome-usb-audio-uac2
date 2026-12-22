@@ -120,11 +120,19 @@ select:
   # Which output of a device with several to play on; the choice is kept over restarts
   - platform: usb_audio
     name: "Preferred USB output"
+  # Only for a device with several inputs: which one to record from
+  - platform: usb_audio
+    type: input
+    name: "Preferred USB input"
 
 text_sensor:
   # The output of the connected device that is in use
   - platform: usb_audio
     name: "USB output in use"
+  # The input that is recorded from
+  - platform: usb_audio
+    type: input
+    name: "USB input in use"
 ```
 
 The format lines are optional; the `speaker` defaults to 48000 Hz, 16-bit, 2 channels. Without them the `microphone`
@@ -182,8 +190,9 @@ later ESPHome versions change in theirs.
   `speaker_interface: 3`, or choose Speakers on the select.
 
 - **microphone_interface** (optional, 0 to 255): the AudioStreaming interface number to record from, for a device
-  with several inputs. Without it, or when the device lacks it, `usb_audio` opens the first recording interface the
-  device announces; a missing one logs a warning. The Cubilux HLMS-C4 announces two recording interfaces, 1 and 2,
+  with several inputs. `usb_audio` records from the input select's kind if the device has it, else from this
+  interface, else from the first recording interface the device announces; a kind or interface the device lacks logs
+  a warning. The Cubilux HLMS-C4 announces two recording interfaces, 1 and 2,
   for its mic and line-in jacks. Each recording interface has its own settings, so the microphone's `sample_rate`
   must be one the chosen interface offers.
 
@@ -194,6 +203,15 @@ adding for a device with several outputs: on a device with one output every choi
 The `text_sensor` is read-only and diagnostic. Its state is the output in use, `interface <N> (<kind>)`, for example
 `interface 4 (headphones)`, or `none` when no output is open. During a switch it keeps the old output until the new
 one is open.
+
+`type: input` makes either one follow the microphone instead; `type: output` is the default. The input `select`
+prefers a kind of input: Automatic, Microphone, Line in or Digital in. The kind is read from the terminal each
+recording interface is wired to (microphones and headsets: Microphone; S/PDIF and other digital connectors: Digital
+in; other jacks and sources: Line in). With Automatic only the input in use is opened; with a kind, each input is
+opened once at plug-in to read its kind. A change while recording closes the input and opens the other, and the
+microphone carries on from the new input after a short gap. The input `text_sensor` shows the input in use, for
+example `interface 2 (line in)`. A device that labels each of its jacks a microphone cannot be told apart by kind; use
+`microphone_interface` for it.
 
 ## Which devices
 

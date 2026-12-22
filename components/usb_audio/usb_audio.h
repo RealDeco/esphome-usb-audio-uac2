@@ -24,6 +24,8 @@ namespace esphome::usb_audio {
 
 /// The words the log uses for an output kind.
 const LogString *kind_name(OutputKind kind);
+/// The words the log uses for an input kind.
+const LogString *input_kind_name(InputKind kind);
 
 enum class Endpoint : uint8_t {
   SPEAKER,
@@ -94,6 +96,8 @@ struct USBAudioEvent {
   uint8_t bits{0};
   uint8_t resolution{0};
   uint8_t channels{0};
+  // Microphone OPENED and PROBED: the wTerminalType the interface records from, 0 when unknown.
+  uint16_t terminal_type{0};
 };
 
 class USBAudioComponent : public Component {
@@ -122,6 +126,16 @@ class USBAudioComponent : public Component {
   /// The output the listeners were last told of, so one that reads it first stays in step; false when that was none.
   bool get_open_output(uint8_t &iface, OutputKind &kind) const;
 
+  // A device's recording interfaces past this many are ignored.
+  static constexpr size_t MAX_INPUTS = 4;
+  /// The input selector's kind; main loop only. A change switches the input when another one matches.
+  void set_input_preference(InputKind kind);
+  InputKind get_input_preference() const { return this->input_selector_; }
+  /// Called in the main loop when the input open for recording changes; iface is -1 when none is open.
+  void add_on_input_callback(std::function<void(int iface, InputKind kind)> &&callback);
+  /// The input the listeners were last told of; false when that was none.
+  bool get_open_input(uint8_t &iface, InputKind &kind) const;
+
   /// Start streaming as soon as the device is connected; the platform hears back through on_stream_state().
   void resume(Endpoint endpoint);
   void suspend(Endpoint endpoint);
@@ -140,8 +154,9 @@ class USBAudioComponent : public Component {
 
  protected:
   static constexpr size_t EVENT_QUEUE_LENGTH = 16;
-  // How long another recording interface waits for microphone_interface; the driver announces a device's interfaces
-  // in one pass, so this only covers events split over two loops.
+  // How long after the last recording interface was announced one that misses microphone_interface or the input
+  // selector waits for one that meets it; the driver announces a device's interfaces in one pass, so this only covers
+  // events split over two loops.
   static constexpr uint32_t MIC_FALLBACK_WAIT_MS = 250;
   static constexpr size_t OP_QUEUE_LENGTH = 8;
   // Extra driver ring buffer space above the speaker's buffer_size, see Op::Type::OPEN.
@@ -184,14 +199,8 @@ class USBAudioComponent : public Component {
     bool close_queued{false};
     // Counts resume() and suspend() calls, so a RESUMED that a later suspend overtook is ignored.
     uint8_t request_seq{0};
-    // A connect that arrived while the old handle was still opening or closing; opened once that finishes.
-    bool connect_deferred{false};
-    uint8_t deferred_addr{0};
-    uint8_t deferred_iface{0};
-    // The last open failed; the next resume() retries it at this address and interface.
+    // The last open failed; the next resume() chooses again and retries it.
     bool open_failed{false};
-    uint8_t failed_addr{0};
-    uint8_t failed_iface{0};
     // A failed close keeps `closing` and is retried after this time, a limited number of times.
     uint8_t close_attempts{0};
     uint32_t close_retry_ms{0};
@@ -238,9 +247,18 @@ class USBAudioComponent : public Component {
   const EndpointState &endpoint_(Endpoint endpoint) const { return this->endpoints_[static_cast<size_t>(endpoint)]; }
   void process_events_(uint32_t now);
   void process_event_(const USBAudioEvent &event, uint32_t now);
-  void open_stream_(Endpoint endpoint, uint8_t addr, uint8_t iface_num);
-  void connect_(Endpoint endpoint, uint8_t addr, uint8_t iface_num);
-  void open_mic_fallback_(uint32_t now);
+  /// A recording announcement; a listed interface or another address means a new plug-in.
+  void add_input_(uint8_t addr, uint8_t iface, uint32_t now);
+  void clear_inputs_();
+  /// The listed input with this interface, or -1.
+  int input_index_(uint8_t iface) const;
+  /// Probe the kinds the input selector needs, then open the input choose_input() picks, closing another one first.
+  void choose_microphone_(uint32_t now);
+  void on_input_probed_(const USBAudioEvent &event);
+  /// The input selector's kind or microphone_interface is not met, and `use` is recorded from instead.
+  void warn_input_choice_(const Input &use);
+  /// Tell the input listeners the input open for recording, iface -1 for none, unless it is what they heard last.
+  void report_input_(int iface, InputKind kind);
   void on_opened_(const USBAudioEvent &event);
   void on_started_(const USBAudioEvent &event);
   void on_resumed_(const USBAudioEvent &event);
@@ -338,11 +356,24 @@ class USBAudioComponent : public Component {
   bool say_choice_{false};
   int16_t preferred_iface_{-1};
   int16_t preferred_mic_iface_{-1};
-  // The first other recording interface announced, opened when microphone_interface does not come; main loop only.
-  bool mic_fallback_{false};
-  uint8_t mic_fallback_addr_{0};
-  uint8_t mic_fallback_iface_{0};
-  uint32_t mic_fallback_since_{0};
+  // The connected device's recording interfaces, main loop only.
+  std::array<Input, MAX_INPUTS> inputs_{};
+  // Bit n: input n was probed, or opened, so its kind is known.
+  uint8_t inputs_known_{0};
+  uint8_t input_count_{0};
+  uint8_t input_addr_{0};
+  // Counts new input lists, so a probe or open asked for an earlier one is told apart.
+  uint8_t inputs_gen_{0};
+  bool input_probe_pending_{false};
+  // When the last input was announced; one that misses the preferences waits MIC_FALLBACK_WAIT_MS from here.
+  uint32_t input_added_ms_{0};
+  // An input that misses the preferences waits for the rest of the announcements; loop() stays awake for it.
+  bool input_waiting_{false};
+  bool say_input_choice_{false};
+  InputKind input_selector_{InputKind::AUTOMATIC};
+  CallbackManager<void(int, InputKind)> input_callback_;
+  int16_t reported_input_iface_{-1};
+  InputKind reported_input_kind_{InputKind::AUTOMATIC};
   OutputKind selector_{OutputKind::AUTOMATIC};
   CallbackManager<void(int, OutputKind)> output_callback_;
   // The output the listeners heard last, -1 for none; get_open_output() gives it, so a listener that reads it first

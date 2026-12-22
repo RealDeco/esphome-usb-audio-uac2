@@ -113,6 +113,48 @@ inline int choose_output(const Output *outputs, size_t count, OutputKind selecto
   return -1;
 }
 
+enum class InputKind : uint8_t { AUTOMATIC, MICROPHONE, LINE_IN, DIGITAL_IN };
+
+/// Never AUTOMATIC. 0x0602, 0x0605 to 0x0607: DIGITAL_IN. Other external (0x06xx) and embedded (0x07xx) sources:
+/// LINE_IN. Else, as microphones (0x02xx), headsets (0x04xx) and unknown terminals: MICROPHONE.
+inline InputKind kind_of_input_terminal(uint16_t terminal_type) {
+  switch (terminal_type) {
+    case 0x0602:
+    case 0x0605:
+    case 0x0606:
+    case 0x0607:
+      return InputKind::DIGITAL_IN;
+    default:
+      break;
+  }
+  const uint8_t group = terminal_type >> 8;
+  return group == 0x06 || group == 0x07 ? InputKind::LINE_IN : InputKind::MICROPHONE;
+}
+
+struct Input {
+  uint8_t iface;
+  // AUTOMATIC until the input was opened or probed
+  InputKind kind;
+};
+
+/// Index of the input to record from, or -1 when there is none. The selector's kind first, then preferred_iface (-1
+/// when unset), then the first one listed.
+inline int choose_input(const Input *inputs, size_t count, InputKind selector, int preferred_iface) {
+  if (selector != InputKind::AUTOMATIC) {
+    for (size_t i = 0; i < count; i++) {
+      if (inputs[i].kind == selector)
+        return static_cast<int>(i);
+    }
+  }
+  if (preferred_iface >= 0) {
+    for (size_t i = 0; i < count; i++) {
+      if (inputs[i].iface == preferred_iface)
+        return static_cast<int>(i);
+    }
+  }
+  return count > 0 ? 0 : -1;
+}
+
 struct Offers {
   uint8_t bits[3];
   uint8_t bits_count;

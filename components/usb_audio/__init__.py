@@ -25,6 +25,12 @@ USBAudioComponent = usb_audio_ns.class_("USBAudioComponent", cg.Component)
 AudioStreamInfo = audio.audio_ns.class_("AudioStreamInfo")
 
 CONF_USB_AUDIO_ID = "usb_audio_id"
+# The select and text_sensor follow the speaker's output, or with "input" the microphone's input
+CONF_TYPE = "type"
+TYPE_OUTPUT = "output"
+TYPE_INPUT = "input"
+TYPE_SCHEMA = cv.Optional(CONF_TYPE, default=TYPE_OUTPUT)
+TYPE_VALIDATOR = cv.one_of(TYPE_OUTPUT, TYPE_INPUT, lower=True)
 BITS_PER_SAMPLE_OPTIONS = [8, 16, 24, 32]
 DEFAULT_BUFFER_SIZE = 6400
 
@@ -121,6 +127,16 @@ def final_validate_one_per_hub(domain: str) -> Callable[[ConfigType], ConfigType
         platform=DOMAIN,
         keys=(CONF_USB_AUDIO_ID,),
         message=f"Only one usb_audio {domain} per usb_audio component is supported",
+    )
+
+
+def final_validate_one_per_type(domain: str) -> Callable[[ConfigType], ConfigType]:
+    """One select or text_sensor for the output and one for the input, per hub."""
+    return fv.unique_platform_key(
+        domain=domain,
+        platform=DOMAIN,
+        keys=(CONF_USB_AUDIO_ID, CONF_TYPE),
+        message=f"Only one usb_audio {domain} of type {{type}} per usb_audio component is supported",
     )
 
 
