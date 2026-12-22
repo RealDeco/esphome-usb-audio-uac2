@@ -152,7 +152,7 @@ void USBAudioMicrophone::on_stream_state(StreamEvent event) {
       // The hub restarts the stream on reconnect, since the microphone still wants it, so keep waiting in STARTING;
       // this also covers a disconnect while the stream was still starting.
       if (this->state_ == microphone::STATE_RUNNING) {
-        ESP_LOGW(TAG, "USB device disconnected, waiting for it to return");
+        ESP_LOGW(TAG, "USB input closed (device unplugged or input switched), waiting for it to return");
         this->running_ = false;
         this->state_ = microphone::STATE_STARTING;
       }

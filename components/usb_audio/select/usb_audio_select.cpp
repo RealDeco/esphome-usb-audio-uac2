@@ -14,17 +14,31 @@ void USBAudioOutputSelect::setup() {
   if (!this->pref_.load(&index) || !this->has_index(index))
     index = 0;
   this->publish_state(index);
-  this->parent_->set_output_preference(static_cast<OutputKind>(index));
+  this->apply_(index);
 }
 
 void USBAudioOutputSelect::control(size_t index) {
   const uint8_t saved = index;
   this->pref_.save(&saved);
   this->publish_state(index);
-  this->parent_->set_output_preference(static_cast<OutputKind>(index));
+  this->apply_(index);
 }
 
-void USBAudioOutputSelect::dump_config() { LOG_SELECT("", "USB Audio Output", this); }
+void USBAudioOutputSelect::apply_(size_t index) {
+  if (this->input_) {
+    this->parent_->set_input_preference(static_cast<InputKind>(index));
+  } else {
+    this->parent_->set_output_preference(static_cast<OutputKind>(index));
+  }
+}
+
+void USBAudioOutputSelect::dump_config() {
+  if (this->input_) {
+    LOG_SELECT("", "USB Audio Input", this);
+  } else {
+    LOG_SELECT("", "USB Audio Output", this);
+  }
+}
 
 }  // namespace esphome::usb_audio
 

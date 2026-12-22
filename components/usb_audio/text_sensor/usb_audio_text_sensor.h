@@ -12,15 +12,19 @@
 
 namespace esphome::usb_audio {
 
-/// The output of the connected device that is open for playback, as "interface 4 (headphones)", or "none".
+/// The output of the connected device that is open for playback, as "interface 4 (headphones)", or with set_input()
+/// the input open for recording, as "interface 2 (line in)"; "none" when there is none.
 class USBAudioOutputTextSensor : public text_sensor::TextSensor, public Component, public Parented<USBAudioComponent> {
  public:
   void setup() override;
   void dump_config() override;
+  void set_input(bool input) { this->input_ = input; }
 
  protected:
-  /// iface is -1 when no output is open.
-  void publish_output_(int iface, OutputKind kind);
+  /// iface is -1 when none is open; `kind` is the words for its kind.
+  void publish_(int iface, const LogString *kind);
+
+  bool input_{false};
 };
 
 }  // namespace esphome::usb_audio
