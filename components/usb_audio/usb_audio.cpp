@@ -542,6 +542,11 @@ void USBAudioComponent::choose_microphone_(uint32_t now) {
     this->enable_loop();
     return;
   }
+  if (open && this->say_input_choice_) {
+    // A selector change that keeps the open input
+    this->say_input_choice_ = false;
+    this->warn_input_choice_(use);
+  }
   if (open || ep.open_failed) {
     // A failed open is tried again by the next resume().
     return;

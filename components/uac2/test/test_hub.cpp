@@ -1266,6 +1266,14 @@ static void test_input_switch() {
   expect_microphone_open(f, 1);
   expect_inputs(f, "1 microphone;2 line in;1 microphone;");
   expect_no_warnings();
+  // A kind the device lacks keeps the open input, and says so
+  f.hub.set_input_preference(InputKind::DIGITAL_IN);
+  pump(f.hub);
+  expect_microphone_open(f, 1);
+  expect_inputs(f, "1 microphone;2 line in;1 microphone;");
+  expect_warning("No digital in on this device; recording from interface 1 (microphone)");
+  if (warnings() != 1)
+    fail("%d WARNINGs logged, one was expected:\n%s", warnings(), host_log_warnings.c_str());
   f.done();
 }
 
