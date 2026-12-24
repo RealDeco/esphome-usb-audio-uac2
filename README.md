@@ -103,6 +103,8 @@ usb_audio:
 uac2:
   # Only for a device with several outputs: the playback interface to prefer, when the select below is Automatic
   # speaker_interface: 4
+  # Only for a device with several inputs: the recording interface to use
+  # microphone_interface: 2
 
 speaker:
   - platform: usb_audio
@@ -118,11 +120,19 @@ select:
   # Which output of a device with several to play on; the choice is kept over restarts
   - platform: usb_audio
     name: "Preferred USB output"
+  # Only for a device with several inputs: which one to record from
+  - platform: usb_audio
+    type: input
+    name: "Preferred USB input"
 
 text_sensor:
   # The output of the connected device that is in use
   - platform: usb_audio
     name: "USB output in use"
+  # The input that is recorded from
+  - platform: usb_audio
+    type: input
+    name: "USB input in use"
 ```
 
 The format lines are optional; the `speaker` defaults to 48000 Hz, 16-bit, 2 channels. Without them the `microphone`
@@ -166,7 +176,7 @@ later ESPHome versions change in theirs.
 - [esp32-s31-function-coreboard-line-in.yaml](examples/esp32-s31-function-coreboard-line-in.yaml): the same with the
   device's input offered to the server as a Sendspin source.
 
-`uac2` has one option:
+`uac2` has two options:
 
 - **speaker_interface** (optional, 0 to 255): the AudioStreaming interface number to prefer for playback. `usb_audio`
   plays on the select's kind of output if the device has a usable one, else on this interface if it is usable, else
@@ -179,7 +189,12 @@ later ESPHome versions change in theirs.
   the sound from the rear output (interface 3) to the headphone jack (interface 4). To keep the rear output, set
   `speaker_interface: 3`, or choose Speakers on the select.
 
-There is no such option for recording yet: `usb_audio` opens the first recording interface a device announces.
+- **microphone_interface** (optional, 0 to 255): the AudioStreaming interface number to record from, for a device
+  with several inputs. `usb_audio` records from the input select's kind if the device has it, else from this
+  interface, else from the first recording interface the device announces; a kind or interface the device lacks logs
+  a warning. The Cubilux HLMS-C4 announces two recording interfaces, 1 and 2,
+  for its mic and line-in jacks. Each recording interface has its own settings, so the microphone's `sample_rate`
+  must be one the chosen interface offers.
 
 The `select` prefers a kind of output: Automatic, Headphones, Speakers, Line out or Digital out. Its choice is kept
 over restarts, and a change while playing closes the output and opens the other, with a short gap. It is only worth
@@ -188,6 +203,15 @@ adding for a device with several outputs: on a device with one output every choi
 The `text_sensor` is read-only and diagnostic. Its state is the output in use, `interface <N> (<kind>)`, for example
 `interface 4 (headphones)`, or `none` when no output is open. During a switch it keeps the old output until the new
 one is open.
+
+`type: input` makes either one follow the microphone instead; `type: output` is the default. The input `select`
+prefers a kind of input: Automatic, Microphone, Line in or Digital in. The kind is read from the terminal each
+recording interface is wired to (microphones and headsets: Microphone; S/PDIF and other digital connectors: Digital
+in; other jacks and sources: Line in). With Automatic only the input in use is opened; with a kind, each input is
+opened once at plug-in to read its kind. A change while recording closes the input and opens the other, and the
+microphone carries on from the new input after a short gap. The input `text_sensor` shows the input in use, for
+example `interface 2 (line in)`. A device that labels each of its jacks a microphone cannot be told apart by kind; use
+`microphone_interface` for it.
 
 ## Which devices
 
@@ -390,9 +414,10 @@ setting and the sample rate request above.
   count of the device's setting. ESPHome's media players hand out 16-bit audio, and a DAC may offer only 24 or 32
   bits; the stock speaker needs a `resampler` speaker in between, which stops at 48 kHz.
 
-The microphone opens the first recording interface at its nearest setting and converts after each read. The USB
-FIFO request and `buffer_size` stay on the configured format, so a device that only offers a wider format than the
-configured one can need a larger `buffer_size`: a warning at the start names the smallest value that fits.
+The microphone opens its recording interface (see `microphone_interface`) at its nearest setting and converts after
+each read. The USB FIFO request and `buffer_size` stay on the configured format, so a device that only offers a wider
+format than the configured one can need a larger `buffer_size`: a warning at the start names the smallest value that
+fits.
 
 ### The lost packets at High Speed
 
@@ -479,7 +504,7 @@ hardware, in the report.
   96 kHz, none at 48 kHz after the start). `buffer_size` on the speaker raises it: with 19,200 bytes at 96 kHz,
   24-bit there was no wait in 90 seconds.
 - A volume change while playing gives a brief click. It has been seen on a Full-Speed device only, the StarTech.
-- Nothing reports recording packets the host controller skipped, and the recording interface cannot be chosen.
+- Nothing reports recording packets the host controller skipped.
 - A feedback endpoint that asks to be read less often than every 32 (micro)frames (`bInterval` above 6) is ignored,
   and the device is sent the nominal rate.
 - Two playback reports that arrive out of order can put an older transfer size back until the driver's next attempt

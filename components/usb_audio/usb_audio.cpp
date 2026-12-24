@@ -55,6 +55,19 @@ const LogString *kind_name(OutputKind kind) {
   }
 }
 
+const LogString *input_kind_name(InputKind kind) {
+  switch (kind) {
+    case InputKind::MICROPHONE:
+      return LOG_STR("microphone");
+    case InputKind::LINE_IN:
+      return LOG_STR("line in");
+    case InputKind::DIGITAL_IN:
+      return LOG_STR("digital in");
+    default:
+      return LOG_STR("unknown");
+  }
+}
+
 // Appends to a log line; what does not fit is cut off.
 static void __attribute__((format(printf, 4, 5))) append(char *line, size_t size, size_t &pos, const char *format,
                                                          ...) {
@@ -131,7 +144,10 @@ void USBAudioComponent::loop() {
     ESP_LOGW(TAG, "%" PRIu32 " USB transfer errors", errors);
   }
 
-  // Stay awake while a lost device still waits to be closed.
+  // Stay awake while a lost device still waits to be closed, or an input waits for the rest of the announcements.
+  if (this->input_waiting_) {
+    return;
+  }
   if (std::any_of(this->endpoints_.begin(), this->endpoints_.end(),
                   [](const EndpointState &ep) { return ep.closing != nullptr; })) {
     return;
@@ -147,6 +163,9 @@ void USBAudioComponent::process_events_(uint32_t now) {
   for (UBaseType_t queued = uxQueueMessagesWaiting(this->event_queue_);
        queued > 0 && xQueueReceive(this->event_queue_, &event, 0) == pdTRUE; queued--) {
     this->process_event_(event, now);
+  }
+  if (this->input_waiting_) {
+    this->choose_microphone_(now);
   }
 }
 
@@ -166,6 +185,11 @@ void USBAudioComponent::dump_config() {
                 "  Speaker registered: %s\n"
                 "  Microphone registered: %s",
                 connected, YESNO(speaker.platform != nullptr), YESNO(microphone.platform != nullptr));
+  if (const int index = this->input_index_(microphone.iface); microphone.handle.load() != nullptr && index >= 0) {
+    const Input &input = this->inputs_[index];
+    ESP_LOGCONFIG(TAG, "  Microphone: interface %u (%s)", input.iface, LOG_STR_ARG(input_kind_name(input.kind)));
+    this->warn_input_choice_(input);
+  }
   // Lines logged at plug-in during boot are gone before the network log is up
   if (speaker.handle.load() != nullptr) {
     this->log_speaker_output_(true);
@@ -193,6 +217,7 @@ bool USBAudioComponent::teardown() {
   // Stop the platforms first, then let the worker close each device once its platform is idle. Without outputs nothing
   // is opened again.
   this->clear_outputs_();
+  this->clear_inputs_();
   this->begin_close_(Endpoint::SPEAKER);
   this->begin_close_(Endpoint::MICROPHONE);
   // The loop time does not advance while components tear down.
@@ -232,10 +257,10 @@ void USBAudioComponent::resume(Endpoint endpoint) {
       this->choose_speaker_();
       return;
     }
-    if (ep.open_failed && !ep.open_pending) {
-      // The device is still plugged in but its last open failed; try again for this start.
+    if (endpoint == Endpoint::MICROPHONE && this->input_count_ > 0) {
+      // Opens the chosen input, a failed open again.
       ep.open_failed = false;
-      this->open_stream_(endpoint, ep.failed_addr, ep.failed_iface);
+      this->choose_microphone_(millis());
       return;
     }
     ESP_LOGD(TAG, "%s interface not connected yet", LOG_STR_ARG(endpoint_name(endpoint)));
@@ -352,16 +377,7 @@ void USBAudioComponent::process_event_(const USBAudioEvent &event, uint32_t now)
         this->add_output_(event.addr, event.iface_num);
         break;
       }
-      auto &ep = this->endpoint_(event.endpoint);
-      if (ep.closing != nullptr) {
-        // A device that came back waits until its old handle is closed; the queue keeps draining meanwhile, so the
-        // worker's CLOSED can arrive.
-        ep.connect_deferred = true;
-        ep.deferred_addr = event.addr;
-        ep.deferred_iface = event.iface_num;
-        break;
-      }
-      this->open_stream_(event.endpoint, event.addr, event.iface_num);
+      this->add_input_(event.addr, event.iface_num, now);
       break;
     }
     case USBAudioEvent::Type::DISCONNECTED:
@@ -380,7 +396,11 @@ void USBAudioComponent::process_event_(const USBAudioEvent &event, uint32_t now)
       this->on_closed_(event, now);
       break;
     case USBAudioEvent::Type::PROBED:
-      this->on_probed_(event);
+      if (event.endpoint == Endpoint::MICROPHONE) {
+        this->on_input_probed_(event);
+      } else {
+        this->on_probed_(event);
+      }
       break;
   }
 }
@@ -411,6 +431,167 @@ void USBAudioComponent::report_output_(int iface, OutputKind kind) {
   this->reported_iface_ = iface;
   this->reported_kind_ = kind;
   this->output_callback_(iface, kind);
+}
+
+void USBAudioComponent::set_input_preference(InputKind kind) {
+  this->input_selector_ = kind;
+  this->say_input_choice_ = true;
+  this->choose_microphone_(millis());
+}
+
+void USBAudioComponent::add_on_input_callback(std::function<void(int iface, InputKind kind)> &&callback) {
+  this->input_callback_.add(std::move(callback));
+}
+
+bool USBAudioComponent::get_open_input(uint8_t &iface, InputKind &kind) const {
+  if (this->reported_input_iface_ < 0) {
+    return false;
+  }
+  iface = this->reported_input_iface_;
+  kind = this->reported_input_kind_;
+  return true;
+}
+
+void USBAudioComponent::report_input_(int iface, InputKind kind) {
+  if (iface == this->reported_input_iface_ && (iface < 0 || kind == this->reported_input_kind_)) {
+    return;
+  }
+  this->reported_input_iface_ = iface;
+  this->reported_input_kind_ = kind;
+  this->input_callback_(iface, kind);
+}
+
+void USBAudioComponent::add_input_(uint8_t addr, uint8_t iface, uint32_t now) {
+  if (this->endpoint_(Endpoint::MICROPHONE).platform == nullptr) {
+    ESP_LOGD(TAG, "Microphone interface connected but not configured");
+    return;
+  }
+  if (this->input_index_(iface) >= 0 || addr != this->input_addr_) {
+    // A new plug-in; whatever is still open belongs to the device before it.
+    this->begin_close_(Endpoint::MICROPHONE);
+    this->clear_inputs_();
+    this->input_addr_ = addr;
+  }
+  if (this->input_count_ == MAX_INPUTS) {
+    ESP_LOGW(TAG, "Microphone interface %u ignored; the first %u of a device are used", iface,
+             static_cast<unsigned>(MAX_INPUTS));
+    return;
+  }
+  this->inputs_[this->input_count_++] = Input{iface, InputKind::AUTOMATIC};
+  this->input_added_ms_ = now;
+  this->say_input_choice_ = true;
+  this->choose_microphone_(now);
+}
+
+void USBAudioComponent::clear_inputs_() {
+  this->input_count_ = 0;
+  this->inputs_known_ = 0;
+  this->inputs_gen_++;
+  this->input_waiting_ = false;
+  // A failed open was for an input of that list.
+  this->endpoint_(Endpoint::MICROPHONE).open_failed = false;
+  this->report_input_(-1, InputKind::AUTOMATIC);
+}
+
+int USBAudioComponent::input_index_(uint8_t iface) const {
+  for (uint8_t i = 0; i < this->input_count_; i++) {
+    if (this->inputs_[i].iface == iface) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+void USBAudioComponent::choose_microphone_(uint32_t now) {
+  auto &ep = this->endpoint_(Endpoint::MICROPHONE);
+  this->input_waiting_ = false;
+  // As for the speaker, an input is probed and opened only while no other open or close of the microphone is under
+  // way; each finishing chooses again.
+  if (this->input_count_ == 0 || this->input_probe_pending_ || ep.open_pending || ep.closing != nullptr) {
+    return;
+  }
+  if (this->input_selector_ != InputKind::AUTOMATIC) {
+    // Only the selector needs the kinds of the inputs that are not open.
+    for (uint8_t i = 0; i < this->input_count_; i++) {
+      if ((this->inputs_known_ >> i) & 1) {
+        continue;
+      }
+      Op op;
+      op.type = Op::Type::PROBE;
+      op.endpoint = Endpoint::MICROPHONE;
+      op.addr = this->input_addr_;
+      op.iface_num = this->inputs_[i].iface;
+      op.seq = this->inputs_gen_;
+      // When the queue is full, the next resume() or change tries again.
+      this->input_probe_pending_ = this->queue_op_(op);
+      return;
+    }
+  }
+
+  const int chosen = choose_input(this->inputs_.data(), this->input_count_, this->input_selector_,
+                                  this->preferred_mic_iface_);
+  const Input &use = this->inputs_[chosen];
+  const bool kind_met = this->input_selector_ != InputKind::AUTOMATIC && use.kind == this->input_selector_;
+  const bool iface_met = this->preferred_mic_iface_ < 0 || use.iface == this->preferred_mic_iface_;
+  const bool open = ep.handle.load() != nullptr;
+  if (open && use.iface != ep.iface) {
+    // The platform hears LOST, and the stream restarts on the other input once this one is closed. A selector change
+    // comes from outside loop(), which finishes the close.
+    ESP_LOGI(TAG, "Microphone: leaving interface %u", ep.iface);
+    this->begin_close_(Endpoint::MICROPHONE);
+    this->enable_loop();
+    return;
+  }
+  if (open && this->say_input_choice_) {
+    // A selector change that keeps the open input
+    this->say_input_choice_ = false;
+    this->warn_input_choice_(use);
+  }
+  if (open || ep.open_failed) {
+    // A failed open is tried again by the next resume().
+    return;
+  }
+  if (!kind_met && !iface_met && now - this->input_added_ms_ < MIC_FALLBACK_WAIT_MS) {
+    // The input asked for may still be announced.
+    this->input_waiting_ = true;
+    this->enable_loop();
+    return;
+  }
+  if (this->say_input_choice_) {
+    this->say_input_choice_ = false;
+    this->warn_input_choice_(use);
+  }
+  Op op;
+  op.type = Op::Type::OPEN;
+  op.endpoint = Endpoint::MICROPHONE;
+  op.addr = this->input_addr_;
+  op.iface_num = use.iface;
+  op.seq = this->inputs_gen_;
+  // When the queue is full, the next resume() or change tries again.
+  ep.open_pending = this->queue_op_(op);
+}
+
+void USBAudioComponent::on_input_probed_(const USBAudioEvent &event) {
+  this->input_probe_pending_ = false;
+  const int index = this->input_index_(event.iface_num);
+  if (event.seq == this->inputs_gen_ && index >= 0) {
+    // An input that cannot be opened stays unknown, and is not probed again.
+    this->inputs_[index].kind = event.ok ? kind_of_input_terminal(event.terminal_type) : InputKind::AUTOMATIC;
+    this->inputs_known_ |= 1u << index;
+  }
+  this->choose_microphone_(millis());
+}
+
+void USBAudioComponent::warn_input_choice_(const Input &use) {
+  const bool kind_met = this->input_selector_ != InputKind::AUTOMATIC && use.kind == this->input_selector_;
+  if (this->input_selector_ != InputKind::AUTOMATIC && !kind_met) {
+    ESP_LOGW(TAG, "No %s on this device; recording from interface %u (%s)",
+             LOG_STR_ARG(input_kind_name(this->input_selector_)), use.iface, LOG_STR_ARG(input_kind_name(use.kind)));
+  }
+  if (!kind_met && this->preferred_mic_iface_ >= 0 && use.iface != this->preferred_mic_iface_) {
+    ESP_LOGW(TAG, "microphone_interface %d is not a recording interface of this device; using interface %u",
+             this->preferred_mic_iface_, use.iface);
+  }
 }
 
 void USBAudioComponent::add_output_(uint8_t addr, uint8_t iface) {
@@ -663,43 +844,6 @@ void USBAudioComponent::warn_cannot_play_(uint8_t iface, const SpeakerOutput &ou
   }
 }
 
-void USBAudioComponent::open_stream_(Endpoint endpoint, uint8_t addr, uint8_t iface_num) {
-  auto &ep = this->endpoint_(endpoint);
-  const LogString *name = endpoint_name(endpoint);
-  if (ep.platform == nullptr) {
-    ESP_LOGD(TAG, "%s interface connected but not configured", LOG_STR_ARG(name));
-    return;
-  }
-  if (ep.open_pending) {
-    // Either a duplicate, or a replacement for a device that went away during the pending open; on_opened_() tells
-    // them apart and replays a replacement.
-    ep.connect_deferred = true;
-    ep.deferred_addr = addr;
-    ep.deferred_iface = iface_num;
-    return;
-  }
-  if (ep.handle.load() != nullptr) {
-    ESP_LOGW(TAG, "%s interface already open, ignoring duplicate event", LOG_STR_ARG(name));
-    return;
-  }
-  Op op;
-  op.type = Op::Type::OPEN;
-  op.endpoint = endpoint;
-  op.addr = addr;
-  op.iface_num = iface_num;
-  if (!this->queue_op_(op)) {
-    // The event is already off the queue, so post it again for a later loop() instead of losing the device.
-    USBAudioEvent event;
-    event.type = USBAudioEvent::Type::CONNECTED;
-    event.endpoint = endpoint;
-    event.addr = addr;
-    event.iface_num = iface_num;
-    this->post_event_(event);
-    return;
-  }
-  ep.open_pending = true;
-}
-
 void USBAudioComponent::on_opened_(const USBAudioEvent &event) {
   auto &ep = this->endpoint_(event.endpoint);
   ep.open_pending = false;
@@ -717,21 +861,15 @@ void USBAudioComponent::on_opened_(const USBAudioEvent &event) {
     this->lost_while_opening_.fill(nullptr);
   }
   if (!event.ok) {
-    if (ep.connect_deferred) {
-      // A newer connect arrived during the failed open; try that one.
-      ep.connect_deferred = false;
-      this->open_stream_(event.endpoint, ep.deferred_addr, ep.deferred_iface);
-      return;
-    }
-    // Keep where the device is, so the next start() retries the open without a replug.
+    // The next start() retries the open without a replug.
     ep.open_failed = true;
-    ep.failed_addr = event.addr;
-    ep.failed_iface = event.iface_num;
     if (ep.active) {
       this->stream_failed_(event.endpoint);
     }
     if (event.endpoint == Endpoint::SPEAKER) {
       this->report_output_(-1, OutputKind::AUTOMATIC);
+    } else {
+      this->report_input_(-1, InputKind::AUTOMATIC);
     }
     return;
   }
@@ -741,13 +879,12 @@ void USBAudioComponent::on_opened_(const USBAudioEvent &event) {
   ESP_LOGI(TAG, "%s interface %u connected (addr=%u)", LOG_STR_ARG(endpoint_name(event.endpoint)), ep.iface,
            event.addr);
   if (lost_meanwhile) {
-    // It went away while the worker was opening it; a connect deferred meanwhile is opened once it is closed.
+    // It went away while the worker was opening it.
     this->handle_disconnect_(event.handle);
     return;
   }
-  // The device that was being opened is still here, so a connect deferred meanwhile was a duplicate.
-  ep.connect_deferred = false;
   OutputKind kind = OutputKind::AUTOMATIC;
+  InputKind input_kind = InputKind::AUTOMATIC;
   if (event.endpoint == Endpoint::SPEAKER) {
     const int index = this->output_index_(ep.iface);
     if (event.seq != this->outputs_gen_ || index < 0) {
@@ -768,12 +905,29 @@ void USBAudioComponent::on_opened_(const USBAudioEvent &event) {
       return;
     }
     kind = out.output.kind;
+  } else {
+    const int index = this->input_index_(ep.iface);
+    if (event.seq != this->inputs_gen_ || index < 0) {
+      // A new plug-in replaced the list it was opened for.
+      this->begin_close_(Endpoint::MICROPHONE);
+      return;
+    }
+    this->inputs_[index].kind = kind_of_input_terminal(event.terminal_type);
+    this->inputs_known_ |= 1u << index;
+    // The selector or the list may have changed while it opened.
+    this->choose_microphone_(millis());
+    if (ep.handle.load() == nullptr) {
+      return;
+    }
+    input_kind = this->inputs_[index].kind;
   }
   if (ep.active) {
     this->start_stream_(event.endpoint);
   }
   if (event.endpoint == Endpoint::SPEAKER) {
     this->report_output_(ep.iface, kind);
+  } else {
+    this->report_input_(ep.iface, input_kind);
   }
 }
 
@@ -908,10 +1062,16 @@ void USBAudioComponent::queue_controls_() {
 
 void USBAudioComponent::handle_disconnect_(uac_host_device_handle_t handle) {
   auto &speaker = this->endpoint_(Endpoint::SPEAKER);
-  if (handle != nullptr && (handle == speaker.closing || this->probe_pending_)) {
-    // The device went away while its output closed or another was probed; its list goes with it.
-    this->clear_outputs_();
-    if (handle == speaker.closing) {
+  auto &microphone = this->endpoint_(Endpoint::MICROPHONE);
+  if (handle != nullptr) {
+    // The device went away while its output or input closed, or another was probed; its list goes with it.
+    if (handle == speaker.closing || this->probe_pending_) {
+      this->clear_outputs_();
+    }
+    if (handle == microphone.closing || this->input_probe_pending_) {
+      this->clear_inputs_();
+    }
+    if (handle == speaker.closing || handle == microphone.closing) {
       return;
     }
   }
@@ -922,6 +1082,8 @@ void USBAudioComponent::handle_disconnect_(uac_host_device_handle_t handle) {
       ESP_LOGI(TAG, "%s interface %u disconnected", LOG_STR_ARG(endpoint_name(endpoint)), ep.iface);
       if (endpoint == Endpoint::SPEAKER) {
         this->clear_outputs_();
+      } else {
+        this->clear_inputs_();
       }
       this->begin_close_(endpoint);
       return;
@@ -999,14 +1161,11 @@ void USBAudioComponent::on_closed_(const USBAudioEvent &event, uint32_t now) {
   ep.stream_started = false;
   ep.start_rejected = false;
   ep.start_pending = false;
-  if (ep.connect_deferred) {
-    // The device came back while its old handle was closing.
-    ep.connect_deferred = false;
-    this->open_stream_(event.endpoint, ep.deferred_addr, ep.deferred_iface);
-  }
+  // A switch, a dropped setting or a new plug-in waited for this close.
   if (event.endpoint == Endpoint::SPEAKER) {
-    // A switch, a dropped setting or a new plug-in waited for this close.
     this->choose_speaker_();
+  } else {
+    this->choose_microphone_(now);
   }
 }
 
@@ -1080,6 +1239,12 @@ void USBAudioComponent::run_op_(const Op &op) {
       esp_err_t err = uac_host_device_open(&dev_cfg, &handle);
       if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to open %s interface: %s", LOG_STR_ARG(name), esp_err_to_name(err));
+      }
+      if (err == ESP_OK && op.endpoint == Endpoint::MICROPHONE) {
+        uac_host_dev_info_t dev_info{};
+        if (uac_host_get_device_info(handle, &dev_info) == ESP_OK) {
+          result.terminal_type = dev_info.terminal_type;
+        }
       }
       result.type = USBAudioEvent::Type::OPENED;
       result.ok = err == ESP_OK;
@@ -1190,11 +1355,18 @@ void USBAudioComponent::run_op_(const Op &op) {
       uac_host_device_handle_t handle{nullptr};
       esp_err_t err = uac_host_device_open(&dev_cfg, &handle);
       if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Failed to open Speaker interface %u: %s", op.iface_num, esp_err_to_name(err));
+        ESP_LOGW(TAG, "Failed to open %s interface %u: %s", LOG_STR_ARG(name), op.iface_num, esp_err_to_name(err));
         this->post_event_(result);
         return;
       }
-      result.ok = this->probe_output_(handle, op.dropped);
+      if (op.endpoint == Endpoint::MICROPHONE) {
+        // Only its kind, for the input selector.
+        uac_host_dev_info_t dev_info{};
+        result.ok = uac_host_get_device_info(handle, &dev_info) == ESP_OK;
+        result.terminal_type = dev_info.terminal_type;
+      } else {
+        result.ok = this->probe_output_(handle, op.dropped);
+      }
       err = uac_host_device_close(handle);
       if (err != ESP_OK) {
         ESP_LOGW(TAG, "uac_host_device_close failed: %s", esp_err_to_name(err));

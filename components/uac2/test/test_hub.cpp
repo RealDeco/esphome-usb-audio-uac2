@@ -332,6 +332,8 @@ struct Fixture {
   FakePlatform microphone{hub, Endpoint::MICROPHONE};
   // Each call of the hub's output listener, as "4 headphones;" or "-1;"
   std::string outputs;
+  // The same for the input listener, as "2 line in;"
+  std::string inputs;
 
   Fixture(const char *name, std::vector<FakeInterface> interfaces) {
     g_test = name;
@@ -342,6 +344,9 @@ struct Fixture {
     this->hub.register_microphone(&this->microphone);
     this->hub.add_on_output_callback([this](int iface, OutputKind kind) {
       this->outputs += iface < 0 ? "-1;" : std::to_string(iface) + " " + LOG_STR_ARG(kind_name(kind)) + ";";
+    });
+    this->hub.add_on_input_callback([this](int iface, InputKind kind) {
+      this->inputs += iface < 0 ? "-1;" : std::to_string(iface) + " " + LOG_STR_ARG(input_kind_name(kind)) + ";";
     });
   }
   void setup() { this->hub.setup(); }
@@ -1054,6 +1059,271 @@ static void test_microphone_padded() {
   f.done();
 }
 
+// A device with two recording interfaces, as the Cubilux HLMS-C4 (mic on 1, line-in on 2), announced in `order`
+static void start_two_inputs(Fixture &f, int preferred, std::vector<uint8_t> order = {1, 2}) {
+  g_driver.interfaces = {{1, true, MICROPHONE_TERMINAL, {alt(2, 2, 16, {44100, 48000})}},
+                         {2, true, MICROPHONE_TERMINAL, {alt(2, 2, 16, {48000}), alt(2, 3, 24, {48000})}}};
+  f.microphone.configured = audio::AudioStreamInfo(16, 2, 48000);
+  if (preferred >= 0)
+    f.hub.set_preferred_microphone_interface(preferred);
+  f.setup();
+  for (const uint8_t number : order)
+    announce(number);
+  pump(f.hub);
+  f.microphone.resume();
+  pump(f.hub);
+}
+
+static void expect_microphone_open(Fixture &f, uint8_t iface) {
+  if (f.hub.open_interface(Endpoint::MICROPHONE) != iface)
+    fail("microphone interface %u is open, %u was expected", f.hub.open_interface(Endpoint::MICROPHONE), iface);
+  if (g_driver.last_start_iface != iface)
+    fail("interface %u was started, %u was expected", g_driver.last_start_iface, iface);
+}
+
+static void test_microphone_interface() {
+  {
+    // Without the option the first one announced, as before
+    Fixture f("microphone interface: default", {});
+    start_two_inputs(f, -1);
+    expect_microphone_open(f, 1);
+    f.done();
+  }
+  {
+    Fixture f("microphone interface: second", {});
+    start_two_inputs(f, 2);
+    expect_microphone_open(f, 2);
+    if (warnings() != 0)
+      fail("%d WARNINGs logged for a microphone_interface the device has:\n%s", warnings(),
+           host_log_warnings.c_str());
+    if (g_driver.open_calls != 1)
+      fail("%d opens, only the chosen interface should be opened", g_driver.open_calls);
+    f.done();
+  }
+  {
+    // The one asked for is announced after the other
+    Fixture f("microphone interface: first, announced last", {});
+    start_two_inputs(f, 1, {2, 1});
+    expect_microphone_open(f, 1);
+    if (warnings() != 0)
+      fail("%d WARNINGs logged:\n%s", warnings(), host_log_warnings.c_str());
+    f.done();
+  }
+  {
+    // The one asked for arrives a loop later, within the wait
+    Fixture f("microphone interface: announced a loop later", {});
+    g_driver.interfaces = {{1, true, MICROPHONE_TERMINAL, {alt(2, 2, 16, {48000})}},
+                           {2, true, MICROPHONE_TERMINAL, {alt(2, 2, 16, {48000})}}};
+    f.microphone.configured = audio::AudioStreamInfo(16, 2, 48000);
+    f.hub.set_preferred_microphone_interface(2);
+    f.setup();
+    announce(1);
+    f.hub.loop();
+    g_time_ms += 100;
+    announce(2);
+    pump(f.hub);
+    f.microphone.resume();
+    pump(f.hub);
+    expect_microphone_open(f, 2);
+    if (warnings() != 0)
+      fail("%d WARNINGs logged:\n%s", warnings(), host_log_warnings.c_str());
+    f.done();
+  }
+  {
+    Fixture f("microphone interface: missing", {});
+    start_two_inputs(f, 9);
+    expect_microphone_open(f, 1);
+    expect_warning("microphone_interface 9 is not a recording interface of this device; using interface 1");
+    if (warnings() != 1)
+      fail("%d WARNINGs logged, one was expected:\n%s", warnings(), host_log_warnings.c_str());
+    f.done();
+  }
+  {
+    // Plugged in again: the option still applies to the new device
+    Fixture f("microphone interface: replug", {});
+    start_two_inputs(f, 2);
+    unplug();
+    pump(f.hub);
+    g_driver.present = true;
+    for (const uint8_t number : {1, 2})
+      g_driver.callback(2, number, UAC_HOST_DRIVER_EVENT_RX_CONNECTED, g_driver.arg);
+    pump(f.hub);
+    f.microphone.resume();
+    pump(f.hub);
+    expect_microphone_open(f, 2);
+    f.done();
+  }
+}
+
+static void expect_published(const USBAudioOutputTextSensor &sensor, std::initializer_list<const char *> states);
+static void expect_outputs(Fixture &f, const char *calls);
+
+static constexpr uint16_t LINE_TERMINAL = 0x0603;
+
+// A mic on 1 and a line-in on 2, each recording from its own jack
+static std::vector<FakeInterface> device_inputs() {
+  return {{1, true, MICROPHONE_TERMINAL, {alt(2, 2, 16, {48000})}}, {2, true, LINE_TERMINAL, {alt(2, 2, 16, {48000})}}};
+}
+
+static void expect_inputs(Fixture &f, const char *calls) {
+  if (f.inputs != calls)
+    fail("the input listener heard \"%s\", \"%s\" was expected", f.inputs.c_str(), calls);
+}
+
+static void expect_no_warnings() {
+  if (warnings() != 0)
+    fail("%d WARNINGs logged:\n%s", warnings(), host_log_warnings.c_str());
+}
+
+static void test_input_selector() {
+  {
+    // Without the selector only the input opened is read, as microphone_interface works
+    Fixture f("input selector: automatic", device_inputs());
+    f.setup();
+    f.announce_all();
+    pump(f.hub);
+    f.microphone.resume();
+    pump(f.hub);
+    expect_microphone_open(f, 1);
+    expect_inputs(f, "1 microphone;");
+    if (g_driver.open_calls != 1)
+      fail("%d opens, only the input used should be opened", g_driver.open_calls);
+    f.done();
+  }
+  {
+    Fixture f("input selector: line in", device_inputs());
+    f.setup();
+    f.hub.set_input_preference(InputKind::LINE_IN);
+    f.announce_all();
+    pump(f.hub);
+    f.microphone.resume();
+    pump(f.hub);
+    expect_microphone_open(f, 2);
+    expect_inputs(f, "2 line in;");
+    expect_no_warnings();
+    // Each input probed once, then the line-in opened; nothing else
+    if (g_driver.trace != "open 1;close 1;open 2;close 2;open 2;told;")
+      fail("the driver saw \"%s\"", g_driver.trace.c_str());
+    f.done();
+  }
+  {
+    // The selector outranks microphone_interface
+    Fixture f("input selector: outranks microphone_interface", device_inputs());
+    f.hub.set_preferred_microphone_interface(1);
+    f.setup();
+    f.hub.set_input_preference(InputKind::LINE_IN);
+    f.announce_all();
+    pump(f.hub);
+    f.microphone.resume();
+    pump(f.hub);
+    expect_microphone_open(f, 2);
+    expect_no_warnings();
+    f.done();
+  }
+  {
+    Fixture f("input selector: kind missing", device_inputs());
+    f.setup();
+    f.hub.set_input_preference(InputKind::DIGITAL_IN);
+    f.announce_all();
+    pump(f.hub);
+    f.microphone.resume();
+    pump(f.hub);
+    expect_microphone_open(f, 1);
+    expect_warning("No digital in on this device; recording from interface 1 (microphone)");
+    if (warnings() != 1)
+      fail("%d WARNINGs logged, one was expected:\n%s", warnings(), host_log_warnings.c_str());
+    dump_config(f);
+    expect_logged(host_log_config, "CONFIG", "  Microphone: interface 1 (microphone)\n");
+    expect_warning("No digital in on this device; recording from interface 1 (microphone)");
+    f.done();
+  }
+}
+
+// A change while recording: the platform hears LOST and records from the other input once it is open
+static void test_input_switch() {
+  Fixture f("input switch while recording", device_inputs());
+  f.setup();
+  f.announce_all();
+  pump(f.hub);
+  f.microphone.resume();
+  pump(f.hub);
+  expect_microphone_open(f, 1);
+  if (!f.microphone.running)
+    fail("the microphone does not run on interface 1");
+  // The platform keeps its start across LOST, as the microphone does
+  f.microphone.requested = false;
+  f.hub.set_input_preference(InputKind::LINE_IN);
+  pump(f.hub);
+  expect_microphone_open(f, 2);
+  if (f.microphone.lost != 1 || f.microphone.failed != 0 || !f.microphone.running)
+    fail("the platform heard LOST %d times and FAILED %d times, and %s", f.microphone.lost, f.microphone.failed,
+         f.microphone.running ? "runs" : "does not run");
+  expect_told(f, 16, 2, 48000, Endpoint::MICROPHONE);
+  expect_inputs(f, "1 microphone;2 line in;");
+  // Back to automatic: the first input again
+  f.hub.set_input_preference(InputKind::AUTOMATIC);
+  pump(f.hub);
+  expect_microphone_open(f, 1);
+  expect_inputs(f, "1 microphone;2 line in;1 microphone;");
+  expect_no_warnings();
+  // A kind the device lacks keeps the open input, and says so
+  f.hub.set_input_preference(InputKind::DIGITAL_IN);
+  pump(f.hub);
+  expect_microphone_open(f, 1);
+  expect_inputs(f, "1 microphone;2 line in;1 microphone;");
+  expect_warning("No digital in on this device; recording from interface 1 (microphone)");
+  if (warnings() != 1)
+    fail("%d WARNINGs logged, one was expected:\n%s", warnings(), host_log_warnings.c_str());
+  f.done();
+}
+
+static void test_input_sensor() {
+  Fixture f("input sensor", device_inputs());
+  USBAudioOutputTextSensor sensor;
+  sensor.set_parent(&f.hub);
+  sensor.set_input(true);
+  f.setup();
+  sensor.setup();
+  f.announce_all();
+  pump(f.hub);
+  f.hub.set_input_preference(InputKind::LINE_IN);
+  pump(f.hub);
+  unplug();
+  pump(f.hub);
+  expect_published(sensor, {"none", "interface 1 (microphone)", "interface 2 (line in)", "none"});
+  // The output listener heard nothing of the inputs
+  expect_outputs(f, "");
+  f.done();
+}
+
+// A replug with another device: its inputs replace the old list
+static void test_input_replug() {
+  Fixture f("input replug", device_inputs());
+  f.setup();
+  f.hub.set_input_preference(InputKind::LINE_IN);
+  f.announce_all();
+  pump(f.hub);
+  f.microphone.resume();
+  pump(f.hub);
+  expect_microphone_open(f, 2);
+  unplug();
+  pump(f.hub);
+  g_driver.present = true;
+  // The line-in is on interface 5 now
+  g_driver.interfaces = {{4, true, MICROPHONE_TERMINAL, {alt(2, 2, 16, {48000})}},
+                         {5, true, LINE_TERMINAL, {alt(2, 2, 16, {48000})}}};
+  for (const uint8_t number : {4, 5})
+    g_driver.callback(2, number, UAC_HOST_DRIVER_EVENT_RX_CONNECTED, g_driver.arg);
+  pump(f.hub);
+  f.microphone.resume();
+  pump(f.hub);
+  expect_microphone_open(f, 5);
+  if (!f.microphone.running)
+    fail("the microphone does not run after the replug");
+  expect_inputs(f, "2 line in;-1;5 line in;");
+  f.done();
+}
+
 // The warning goes by the device's bit resolution; the format the platform converts from by its subframe size
 static void test_microphone_resolution() {
   {
@@ -1290,6 +1560,11 @@ int main() {
   test_microphone_narrowed();
   test_microphone_padded();
   test_microphone_resolution();
+  test_microphone_interface();
+  test_input_selector();
+  test_input_switch();
+  test_input_sensor();
+  test_input_replug();
   test_in_use_at_plug_in();
   test_in_use_after_a_switch();
   test_in_use_after_unplug();
