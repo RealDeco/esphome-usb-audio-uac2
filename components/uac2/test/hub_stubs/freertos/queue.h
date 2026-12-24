@@ -35,6 +35,7 @@ static inline BaseType_t xQueueReceive(QueueHandle_t q, void *item, TickType_t t
   return pdTRUE;
 }
 static inline UBaseType_t uxQueueMessagesWaiting(QueueHandle_t q) { return q->count; }
+static inline UBaseType_t uxQueueSpacesAvailable(QueueHandle_t q) { return q->length - q->count; }
 static inline BaseType_t xQueueReset(QueueHandle_t q) {
   q->head = 0;
   q->count = 0;

@@ -426,10 +426,11 @@ handler, which has one microframe (125 µs) for that at High Speed. The handler 
 it is sometimes too slow: the next transfer then loses its first packet. Here that cost 61 packets a minute.
 The details are in [esp-usb issue 654](https://github.com/espressif/esp-usb/issues/654). Espressif's fix for the
 library, [esp-usb pull request 659](https://github.com/espressif/esp-usb/pull/659), adds
-`CONFIG_USB_HOST_ISR_HANDLER_IN_IRAM` (off by default) and was not in a released `espressif/usb` in December 2026.
+`CONFIG_USB_HOST_ISR_HANDLER_IN_IRAM` (off by default) and was released in `espressif/usb` 1.7.0 on 2026-12-16;
+ESPHome 2026.12.2 still builds with 1.6.1.
 
-Until it is, the driver copy places the handler's code in RAM with its own linker fragment
-(`CONFIG_UAC_USB_INTERRUPT_PATH_IN_RAM`, on by default, about 11 KB of RAM). With it, no packet was lost in
+Until ESPHome builds with that version or newer, the driver copy places the handler's code in RAM with its own linker
+fragment (`CONFIG_UAC_USB_INTERRUPT_PATH_IN_RAM`, on by default, about 11 KB of RAM). With it, no packet was lost in
 4,387,645 transfers. The fragment names the library as ESP-IDF 6 builds it (`libespressif__usb.a`,
 `libesp_hal_usb.a`). Where the USB host library is part of ESP-IDF itself (ESP-IDF 5.x), it has no effect; a
 High-Speed port on such a build (ESP32-P4) is untested and may lose packets.
@@ -516,10 +517,13 @@ hardware, in the report.
   the interface, and with the device's last open interface the device too. The driver's disconnect handler closes
   each interface of the device as well: it can fail its `assert` that the device is still listed, wait on the lock
   that the hub's close then deletes, or use the freed interface. It has not been seen on hardware.
-- **A restart while audio plays** took about a second longer and logged one warning, `usb_audio did not complete
-  teardown within 1000 ms`. Seen once, on 2026-12-10 with the CUBILUX CA7: the board then restarted, kept the
-  chosen output, and the CA7 played afterwards. Restarts made while nothing played logged no such line. Whether
-  earlier versions do the same has not been tried.
+- **A restart while a stream runs** took about a second longer and logged one warning, `usb_audio did not complete
+  teardown within 1000 ms`. Seen at both such restarts on 2026-12-10, with the CUBILUX CA7, and at none of six
+  restarts without a running stream: the board then restarted, kept the chosen output, and the CA7 played
+  afterwards. Stopping a running stream is a control transfer, which completes only when the USB host library's
+  events are handled, and ESPHome's `usb_host` handles them in its `loop()`, which has stopped by then. The hub now
+  handles them in its `teardown()` as well; an offline test covers that, and a restart on hardware with it has not
+  been tried. By their code, earlier versions waited the same way.
 
 ## Tests
 

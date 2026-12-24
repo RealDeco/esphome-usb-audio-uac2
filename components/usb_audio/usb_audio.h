@@ -197,6 +197,8 @@ class USBAudioComponent : public Component {
     bool open_pending{false};
     bool start_pending{false};
     bool close_queued{false};
+    // An open or probe found the queue full; it is chosen again once the queue has room.
+    bool choose_again{false};
     // Counts resume() and suspend() calls, so a RESUMED that a later suspend overtook is ignored.
     uint8_t request_seq{0};
     // The last open failed; the next resume() chooses again and retries it.
@@ -269,6 +271,7 @@ class USBAudioComponent : public Component {
   void begin_close_(Endpoint endpoint);
   bool finish_closes_(uint32_t now);
   bool queue_op_(const Op &op);
+  bool queue_choice_(EndpointState &ep, const Op &op);
   void queue_controls_();
   void post_event_(const USBAudioEvent &event);
   /// A playback announcement; a listed interface or another address means a new plug-in.

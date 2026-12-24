@@ -14,6 +14,7 @@
 
 extern "C" {
 #include "esp_err.h"
+#include "usb/usb_host.h"
 }
 
 namespace esphome::usb_audio {
@@ -144,12 +145,13 @@ void USBAudioComponent::loop() {
     ESP_LOGW(TAG, "%" PRIu32 " USB transfer errors", errors);
   }
 
-  // Stay awake while a lost device still waits to be closed, or an input waits for the rest of the announcements.
+  // Stay awake while a lost device still waits to be closed, an open or probe waits for room in the queue, or an input
+  // waits for the rest of the announcements.
   if (this->input_waiting_) {
     return;
   }
   if (std::any_of(this->endpoints_.begin(), this->endpoints_.end(),
-                  [](const EndpointState &ep) { return ep.closing != nullptr; })) {
+                  [](const EndpointState &ep) { return ep.closing != nullptr || ep.choose_again; })) {
     return;
   }
   this->disable_loop();
@@ -164,7 +166,12 @@ void USBAudioComponent::process_events_(uint32_t now) {
        queued > 0 && xQueueReceive(this->event_queue_, &event, 0) == pdTRUE; queued--) {
     this->process_event_(event, now);
   }
-  if (this->input_waiting_) {
+  // A dropped open or probe is tried again only once the worker has made room, so a full queue warns once.
+  if (this->endpoint_(Endpoint::SPEAKER).choose_again && uxQueueSpacesAvailable(this->op_queue_) > 0) {
+    this->choose_speaker_();
+  }
+  if (this->input_waiting_ ||
+      (this->endpoint_(Endpoint::MICROPHONE).choose_again && uxQueueSpacesAvailable(this->op_queue_) > 0)) {
     this->choose_microphone_(now);
   }
 }
@@ -214,6 +221,10 @@ bool USBAudioComponent::teardown() {
   if (this->event_queue_ == nullptr) {
     return true;
   }
+  // usb_host's loop() has stopped, and the stop of a running stream is a control transfer that completes only when the
+  // USB host library's events are handled.
+  uint32_t event_flags;
+  usb_host_lib_handle_events(0, &event_flags);
   // Stop the platforms first, then let the worker close each device once its platform is idle. Without outputs nothing
   // is opened again.
   this->clear_outputs_();
@@ -505,6 +516,7 @@ int USBAudioComponent::input_index_(uint8_t iface) const {
 void USBAudioComponent::choose_microphone_(uint32_t now) {
   auto &ep = this->endpoint_(Endpoint::MICROPHONE);
   this->input_waiting_ = false;
+  ep.choose_again = false;
   // As for the speaker, an input is probed and opened only while no other open or close of the microphone is under
   // way; each finishing chooses again.
   if (this->input_count_ == 0 || this->input_probe_pending_ || ep.open_pending || ep.closing != nullptr) {
@@ -522,8 +534,7 @@ void USBAudioComponent::choose_microphone_(uint32_t now) {
       op.addr = this->input_addr_;
       op.iface_num = this->inputs_[i].iface;
       op.seq = this->inputs_gen_;
-      // When the queue is full, the next resume() or change tries again.
-      this->input_probe_pending_ = this->queue_op_(op);
+      this->input_probe_pending_ = this->queue_choice_(ep, op);
       return;
     }
   }
@@ -567,8 +578,7 @@ void USBAudioComponent::choose_microphone_(uint32_t now) {
   op.addr = this->input_addr_;
   op.iface_num = use.iface;
   op.seq = this->inputs_gen_;
-  // When the queue is full, the next resume() or change tries again.
-  ep.open_pending = this->queue_op_(op);
+  ep.open_pending = this->queue_choice_(ep, op);
 }
 
 void USBAudioComponent::on_input_probed_(const USBAudioEvent &event) {
@@ -636,6 +646,7 @@ int USBAudioComponent::output_index_(uint8_t iface) const {
 
 void USBAudioComponent::choose_speaker_() {
   auto &ep = this->endpoint_(Endpoint::SPEAKER);
+  ep.choose_again = false;
   // An interface is probed and opened only while no other open or close of the speaker is under way, so a probe never
   // meets the open interface; each finishing chooses again.
   if (this->output_count_ == 0 || this->probe_pending_ || ep.open_pending || ep.closing != nullptr) {
@@ -653,8 +664,7 @@ void USBAudioComponent::choose_speaker_() {
     op.iface_num = out.output.iface;
     op.seq = this->outputs_gen_;
     op.dropped = out.dropped;
-    // When the queue is full, the next resume() or change tries again.
-    this->probe_pending_ = this->queue_op_(op);
+    this->probe_pending_ = this->queue_choice_(ep, op);
     return;
   }
 
@@ -702,8 +712,7 @@ void USBAudioComponent::choose_speaker_() {
   op.iface_num = use.iface;
   op.seq = this->outputs_gen_;
   op.frame_bytes = usb.frames_to_bytes(1);
-  // When the queue is full, the next resume() or change tries again.
-  ep.open_pending = this->queue_op_(op);
+  ep.open_pending = this->queue_choice_(ep, op);
 }
 
 void USBAudioComponent::on_probed_(const USBAudioEvent &event) {
@@ -878,8 +887,10 @@ void USBAudioComponent::on_opened_(const USBAudioEvent &event) {
   ep.iface = event.iface_num;
   ESP_LOGI(TAG, "%s interface %u connected (addr=%u)", LOG_STR_ARG(endpoint_name(event.endpoint)), ep.iface,
            event.addr);
-  if (lost_meanwhile) {
-    // It went away while the worker was opening it.
+  // It went away while the worker was opening it. When a new plug-in has replaced the list meanwhile, the check below
+  // closes it and keeps the new list.
+  const uint8_t gen = event.endpoint == Endpoint::SPEAKER ? this->outputs_gen_ : this->inputs_gen_;
+  if (lost_meanwhile && event.seq == gen) {
     this->handle_disconnect_(event.handle);
     return;
   }
@@ -1175,6 +1186,16 @@ bool USBAudioComponent::queue_op_(const Op &op) {
     return false;
   }
   return true;
+}
+
+// An open or probe of the chosen interface; when the queue is full, loop() chooses again once it has room.
+bool USBAudioComponent::queue_choice_(EndpointState &ep, const Op &op) {
+  if (this->queue_op_(op)) {
+    return true;
+  }
+  ep.choose_again = true;
+  this->enable_loop();
+  return false;
 }
 
 void USBAudioComponent::post_event_(const USBAudioEvent &event) {

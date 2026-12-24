@@ -73,10 +73,16 @@ static struct FakeDriver {
   std::function<esp_err_t(uint8_t alt)> start_result;
   // Runs once, inside the next uac_host_get_device_alt_param()
   std::function<void()> on_alt_param;
+  // Runs once, inside the next open of a stream (not a probe), with the new handle
+  std::function<void(uac_interface &)> on_stream_open;
   // Interfaces opened and closed, and the platform told a format, in order
   std::string trace;
   // Opens of this interface fail
   uint8_t refused{0};
+  // Runs inside uac_host_device_stop(), where the driver waits for its control transfer
+  std::function<void()> while_stopping;
+  // Calls of usb_host_lib_handle_events()
+  int library_events_handled{0};
 } g_driver;
 
 static const FakeInterface *find_interface(uint8_t number) {
@@ -138,6 +144,12 @@ esp_err_t uac_host_device_open(const uac_host_device_config_t *config, uac_host_
       g_driver.last_open_buffer = config->buffer_size;
       g_driver.trace += "open " + std::to_string(iface->number) + ";";
       *handle = &h;
+      // A probe asks for no threshold
+      if (config->buffer_threshold != 0 && g_driver.on_stream_open) {
+        const std::function<void(uac_interface &)> run = std::move(g_driver.on_stream_open);
+        g_driver.on_stream_open = nullptr;
+        run(h);
+      }
       return ESP_OK;
     }
   }
@@ -163,7 +175,18 @@ esp_err_t uac_host_device_start(uac_host_device_handle_t handle, const uac_host_
   return g_driver.start_result ? g_driver.start_result(config->alt_setting) : ESP_OK;
 }
 
-esp_err_t uac_host_device_stop(uac_host_device_handle_t handle) { return valid(handle) ? ESP_OK : ESP_ERR_INVALID_ARG; }
+esp_err_t uac_host_device_stop(uac_host_device_handle_t handle) {
+  if (!valid(handle))
+    return ESP_ERR_INVALID_ARG;
+  if (g_driver.while_stopping)
+    g_driver.while_stopping();
+  return ESP_OK;
+}
+esp_err_t usb_host_lib_handle_events(TickType_t timeout_ticks, uint32_t *event_flags_ret) {
+  g_driver.library_events_handled++;
+  *event_flags_ret = 0;
+  return ESP_OK;
+}
 esp_err_t uac_host_device_suspend(uac_host_device_handle_t handle) {
   return valid(handle) ? ESP_OK : ESP_ERR_INVALID_ARG;
 }
@@ -231,6 +254,13 @@ class TestHub : public USBAudioComponent {
   }
   uint8_t output_count() const { return this->output_count_; }
   bool lists(uint8_t iface) const { return this->output_index_(iface) >= 0; }
+  // Fills the worker's queue with ops that do nothing without an open speaker
+  void fill_op_queue() {
+    Op op;
+    op.type = Op::Type::CONTROLS;
+    while (xQueueSend(this->op_queue_, &op, 0) == pdTRUE) {
+    }
+  }
 };
 
 // Behaves towards the hub as the speaker and microphone do
@@ -1324,6 +1354,72 @@ static void test_input_replug() {
   f.done();
 }
 
+// The device goes away while its stream interface opens, and comes back at another address before the open reports
+// back. The new device's list stays, and its interface is opened once the lost one is closed.
+static void test_lost_during_open() {
+  for (const Endpoint endpoint : {Endpoint::SPEAKER, Endpoint::MICROPHONE}) {
+    const bool speaker = endpoint == Endpoint::SPEAKER;
+    Fixture f(speaker ? "lost during open: speaker" : "lost during open: microphone",
+              speaker ? device_a() : device_inputs());
+    FakePlatform &platform = speaker ? f.speaker : f.microphone;
+    f.setup();
+    g_driver.on_stream_open = [](uac_interface &handle) {
+      handle.callback(&handle, UAC_HOST_DRIVER_EVENT_DISCONNECTED, handle.arg);
+      for (const auto &iface : g_driver.interfaces)
+        g_driver.callback(2, iface.number,
+                          iface.capture ? UAC_HOST_DRIVER_EVENT_RX_CONNECTED : UAC_HOST_DRIVER_EVENT_TX_CONNECTED,
+                          g_driver.arg);
+    };
+    f.announce_all();
+    pump(f.hub);
+    if (g_driver.on_stream_open)
+      fail("no stream interface was opened");
+    const uint8_t expected = speaker ? 4 : 1;
+    if (f.hub.open_interface(endpoint) != expected)
+      fail("interface %u is open after the device came back, %u was expected", f.hub.open_interface(endpoint),
+           expected);
+    platform.resume();
+    pump(f.hub);
+    if (!platform.running)
+      fail("the platform does not run on the device that came back");
+    f.done();
+  }
+}
+
+// An open or probe that finds the worker's queue full is tried again once the queue has room, without a WARNING for
+// each loop in between.
+static void test_queue_full_at_plug_in() {
+  for (const Endpoint endpoint : {Endpoint::SPEAKER, Endpoint::MICROPHONE}) {
+    const bool speaker = endpoint == Endpoint::SPEAKER;
+    Fixture f(speaker ? "queue full at plug-in: speaker" : "queue full at plug-in: microphone",
+              speaker ? device_a() : device_inputs());
+    FakePlatform &platform = speaker ? f.speaker : f.microphone;
+    f.setup();
+    // The platform waits for the device, and starts no other way
+    platform.resume();
+    f.hub.fill_op_queue();
+    f.announce_all();
+    f.hub.loop();
+    expect_warning("USB audio work queue full");
+    const int dropped = warnings();
+    for (int i = 0; i < 5; i++) {
+      g_time_ms += 10;
+      if (!f.hub.loop_enabled)
+        fail("the hub went to sleep with a dropped %s", speaker ? "probe" : "open");
+      f.hub.loop();
+    }
+    if (warnings() != dropped)
+      fail("%d more WARNINGs while the queue stayed full:\n%s", warnings() - dropped, host_log_warnings.c_str());
+    pump(f.hub);
+    const uint8_t expected = speaker ? 4 : 1;
+    if (f.hub.open_interface(endpoint) != expected)
+      fail("interface %u is open once the queue had room, %u was expected", f.hub.open_interface(endpoint), expected);
+    if (!platform.running)
+      fail("the platform does not run once the queue had room");
+    f.done();
+  }
+}
+
 // The warning goes by the device's bit resolution; the format the platform converts from by its subframe size
 static void test_microphone_resolution() {
   {
@@ -1525,6 +1621,42 @@ static void test_sensor_set_up_after_the_output_opened() {
   f.done();
 }
 
+// A restart while a stream runs. Its stop is a control transfer, which finishes only once the USB host library's
+// events are handled, and usb_host's loop(), which handles them, has stopped.
+static void test_teardown_while_a_stream_runs() {
+  Fixture f("teardown while a stream runs", {{3, false, SPEAKER_TERMINAL, {alt(2, 2, 16)}}});
+  f.setup();
+  f.announce_all();
+  pump(f.hub);
+  f.speaker.resume();
+  pump(f.hub);
+  if (!f.speaker.running)
+    fail("the stream does not run");
+  // The main loop's side while the worker waits in the driver: one teardown() each millisecond
+  g_driver.while_stopping = [&f]() {
+    const int handled = g_driver.library_events_handled;
+    for (int ms = 0; g_driver.library_events_handled == handled; ms++) {
+      if (ms == 1000)
+        fail("nothing handled the USB host library's events for 1000 ms, so the stream's stop could not finish");
+      if (f.hub.teardown())
+        fail("teardown() returned true while the worker was stopping the stream");
+      g_time_ms++;
+    }
+  };
+  bool done = false;
+  for (int ms = 0; ms < 1000 && !done; ms++) {
+    done = f.hub.teardown();
+    while (f.hub.run_one_op()) {
+    }
+    g_time_ms++;
+  }
+  if (!done)
+    fail("teardown() did not finish within 1000 ms");
+  if (g_driver.open_handles != 0)
+    fail("%d handles stay open after teardown()", g_driver.open_handles);
+  printf("ok: %s\n", g_test);
+}
+
 int main() {
   test_default_output();
   test_dump_without_a_device();
@@ -1565,6 +1697,8 @@ int main() {
   test_input_switch();
   test_input_sensor();
   test_input_replug();
+  test_lost_during_open();
+  test_queue_full_at_plug_in();
   test_in_use_at_plug_in();
   test_in_use_after_a_switch();
   test_in_use_after_unplug();
@@ -1575,6 +1709,7 @@ int main() {
   test_switch_from_the_listener_after_a_failed_open();
   test_sensor_follows_the_outputs();
   test_sensor_set_up_after_the_output_opened();
+  test_teardown_while_a_stream_runs();
   printf("PASS\n");
   return 0;
 }
